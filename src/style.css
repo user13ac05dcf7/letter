@@ -401,7 +401,8 @@ headerbar button.compose-send image {
 
 headerbar button.unread-filter:checked,
 headerbar button.conversation-toggle:checked,
-headerbar button.search-toggle:checked {
+headerbar button.search-toggle:checked,
+headerbar button.people-toggle:checked {
   background: color-mix(in srgb, var(--accent-bg-color) 28%, transparent);
   color: var(--accent-color);
 }

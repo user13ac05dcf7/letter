@@ -392,7 +392,7 @@ public partial class Mail.Window {
         bool restore,
         Cancellable cancellable
     ) {
-        this.folder_bin.child = this.folder_scrolled;
+        show_sidebar_list ();
         apply_folder_tree (folders);
         remember_folder_tree (account, folders);
         mark_inbox_tree_on_sidebar ();
@@ -440,11 +440,13 @@ public partial class Mail.Window {
          * the folder tree was already cached. The first open is startup sync;
          * a click after that is folder sync. */
         this.folder_clicks_sync = false;
+        this.people_preloading = true;
         restore_folder_selection ();
         var token = show_sync_status (_("Loading local cache…"));
         try {
             yield preload_all_header_lists_from_disk (account, cancellable);
         } finally {
+            this.people_preloading = false;
             hide_sync_status (token);
         }
         /* Server work starts only after the cached tree and lists are shown. */

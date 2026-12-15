@@ -34,6 +34,7 @@ public partial class Mail.Window {
                 bump_folder_total (sent_folder);
             } else {
                 Conversation.prune_duplicate_sends (cache);
+                this.people_cache_edits++;
                 shown = existing;
                 link_sent_to_open_message (shown);
             }

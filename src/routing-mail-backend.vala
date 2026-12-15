@@ -94,6 +94,9 @@ public class Mail.RoutingMailBackend : Object, MailBackend {
         backend.transfer_failed.connect ((account, from, uids, error) => {
             transfer_failed (account, from, uids, error);
         });
+        backend.preview_ready.connect ((account, folder, uid, preview) => {
+            preview_ready (account, folder, uid, preview);
+        });
     }
 
     private MailBackend engine (Account account) {
@@ -170,6 +173,14 @@ public class Mail.RoutingMailBackend : Object, MailBackend {
             max_new,
             cancellable
         );
+    }
+
+    public async HashTable<string, string>? store_missing_previews (
+        Account account,
+        Folder folder,
+        Cancellable? cancellable = null
+    ) throws Error {
+        return yield engine (account).store_missing_previews (account, folder, cancellable);
     }
 
     public async int local_uid_count (

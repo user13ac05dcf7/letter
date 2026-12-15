@@ -561,6 +561,18 @@ public partial class Mail.MailSession {
         Message message,
         Camel.MessageInfo info
     ) {
+        /* Rows from Letter's header list may predate the addresses and the
+         * preview Camel has now; they are reused on merge, so take them
+         * here. */
+        if (message.from_address == null || message.from_address.length == 0)
+            message.from_address = Utils.address_keys (info.get_from ());
+        if (message.recipient_addresses == null || message.recipient_addresses.length == 0)
+            message.recipient_addresses = Utils.address_keys (info.get_to (), info.get_cc ());
+        if (message.preview == null || message.preview.length == 0) {
+            var preview = info.get_preview ();
+            if (preview != null && preview.length > 0)
+                message.preview = preview;
+        }
         var flags = info.get_flags ();
         message.seen = (flags & Camel.MessageFlags.SEEN) != 0;
         if (uses_outlook_flag_semantics (account)) {
@@ -630,11 +642,14 @@ public partial class Mail.MailSession {
             from = from,
             to = to,
             cc = cc,
+            from_header = from_raw,
             to_header = to_header,
             cc_header = cc_header,
             from_blob = from_blob.str,
             to_blob = to_blob.str,
             list_address = list_address,
+            from_address = Utils.address_keys (from_raw),
+            recipient_addresses = Utils.address_keys (to_raw, cc_raw),
             date = date,
             seen = (flags & Camel.MessageFlags.SEEN) != 0,
             flagged = flagged,
@@ -705,6 +720,8 @@ public partial class Mail.MailSession {
             from_blob = from_blob.str,
             to_blob = to_blob.str,
             list_address = to_display,
+            from_address = Utils.address_keys (from),
+            recipient_addresses = Utils.address_keys (to, cc),
             date = date,
             seen = true,
             has_attachment = mime.has_attachment (),

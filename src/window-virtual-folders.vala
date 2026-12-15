@@ -102,6 +102,7 @@ public partial class Mail.Window {
     }
 
     private void sync_bookmarks_folder () {
+        queue_people_refresh ();
         if (is_gmail_account ()) {
             var existing = bookmarks_row ();
             if (existing != null) {

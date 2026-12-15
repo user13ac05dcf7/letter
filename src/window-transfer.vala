@@ -218,7 +218,8 @@ public partial class Mail.Window {
         GenericArray<Message> messages,
         Folder destination,
         bool archive_only,
-        bool from_thread
+        bool from_thread,
+        bool from_list = true
     ) {
         var account = this.selected_account;
         if (this.mail_session == null || account == null || messages.length == 0)
@@ -271,9 +272,11 @@ public partial class Mail.Window {
             return;
 
         this.open_conversation?.refresh ();
-        if (from_thread)
+        /* Mail picked outside the message list (a person's menu) leaves its
+         * selection alone; the People refresh drops the rows. */
+        if (from_list && from_thread)
             finish_thread_bulk ();
-        else
+        else if (from_list)
             finish_conversation_bulk ();
 
         for (uint i = 0; i < groups.length; i++)
@@ -804,6 +807,8 @@ public partial class Mail.Window {
                 if (cache[i].uid != uid)
                     continue;
                 cache.remove_index (i);
+                this.people_cache_edits++;
+                queue_people_refresh ();
                 break;
             }
         }
@@ -837,6 +842,8 @@ public partial class Mail.Window {
             if (cache[i].uid != uid)
                 continue;
             cache.remove_index (i);
+            this.people_cache_edits++;
+            queue_people_refresh ();
             return;
         }
     }
@@ -870,6 +877,8 @@ public partial class Mail.Window {
                 return;
         }
         cache.add (message);
+        this.people_cache_edits++;
+        queue_people_refresh ();
     }
 
     private void remember_list_focus (Conversation conversation, uint position) {

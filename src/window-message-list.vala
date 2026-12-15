@@ -469,6 +469,7 @@ public partial class Mail.Window {
         var known = snapshot_uids (cache);
 
         var added = this.mail_session.append_live_headers (account, folder, cache);
+        this.people_cache_edits++;
         if (created) {
             if (added == 0)
                 return;
@@ -497,6 +498,7 @@ public partial class Mail.Window {
                 if (cache[j].uid != uid)
                     continue;
                 cache.remove_index (j);
+                this.people_cache_edits++;
                 break;
             }
             if (is_current_folder (folder))
@@ -513,6 +515,8 @@ public partial class Mail.Window {
         apply_folder_counts_from_list (account, folder, total, unread, cache.length);
         refresh_folder_badge (folder);
         sync_bookmarks_folder ();
+        if (added > 0 && !created && PeopleIndex.brings_new_mail (folder, cache, known))
+            people_mail_arrived ();
         sync_important_markers ();
         if (is_current_folder (folder) && this.search_text.length == 0) {
             if (added > 0 || removed.length > 0)
@@ -554,6 +558,51 @@ public partial class Mail.Window {
             on_message_selection_changed ();
         if (keep_scroll)
             restore_list_scroll (scroll_y);
+    }
+
+    /* Mail cached before previews were stored in Camel's summary: store
+     * them once per folder, then show them in one pass over its list. */
+    private async void store_missing_previews (Account account, Cancellable cancellable) {
+        var folders = folders_from_tree (false);
+        for (uint i = 0; i < folders.length; i++) {
+            var folder = folders[i];
+            if (folder.is_virtual_view)
+                continue;
+            HashTable<string, string>? stored = null;
+            try {
+                stored = yield this.mail_session.store_missing_previews (account, folder, cancellable);
+            } catch (Error e) {
+                if (e is IOError.CANCELLED)
+                    return;
+                debug ("Could not store previews of %s: %s", folder.name, e.message);
+            }
+            if (cancellable.is_cancelled () || !is_current_account (account))
+                return;
+            if (stored != null && stored.size () > 0)
+                apply_stored_previews (account, folder, stored);
+        }
+    }
+
+    private void apply_stored_previews (Account account, Folder folder, HashTable<string, string> stored) {
+        var cached = this.message_cache.get (message_cache_key (account, folder));
+        if (cached == null)
+            return;
+        uint applied = 0;
+        for (uint i = 0; i < cached.length; i++) {
+            var message = cached[i];
+            if (message.uid == null || (message.preview != null && message.preview.length > 0))
+                continue;
+            var preview = stored.get (message.uid);
+            if (preview == null)
+                continue;
+            message.preview = preview;
+            applied++;
+        }
+        if (applied == 0)
+            return;
+        queue_header_list_cache_save (account, folder, cached);
+        for (uint i = 0; i < this.message_store.get_n_items (); i++)
+            (this.message_store.get_item (i) as Conversation)?.refresh ();
     }
 
     private void restore_list_scroll (double y) {
@@ -603,6 +652,7 @@ public partial class Mail.Window {
             return;
 
         row.list_position = item.position;
+        row.hide_sender = this.selected_folder != null && this.selected_folder.person_address != null;
         row.bind (conversation, this.search_text.length > 0 ? this.search_tokens : null);
     }
 

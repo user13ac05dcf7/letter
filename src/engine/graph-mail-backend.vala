@@ -750,6 +750,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
                 uid = h.id,
                 subject = h.subject ?? _("(No subject)"),
                 from = from,
+                from_header = from_raw,
                 to = to,
                 to_header = to_raw.length > 0 ? to_raw : null,
                 date = date,
@@ -812,11 +813,15 @@ public class Mail.GraphMailBackend : Object, MailBackend {
                  * and the date into “Unknown sender”. */
                 if (graph_has (incoming, LetterGraph.HeaderField.SUBJECT))
                     prior.subject = incoming.subject;
-                if (graph_has (incoming, LetterGraph.HeaderField.FROM))
+                if (graph_has (incoming, LetterGraph.HeaderField.FROM)) {
                     prior.from = incoming.from;
+                    prior.from_header = incoming.from_header;
+                    prior.from_address = null;
+                }
                 if (graph_has (incoming, LetterGraph.HeaderField.TO)) {
                     prior.to = incoming.to;
                     prior.to_header = incoming.to_header;
+                    prior.recipient_addresses = null;
                 }
                 if (graph_has (incoming, LetterGraph.HeaderField.DATE))
                     prior.date = incoming.date;
@@ -1449,6 +1454,15 @@ public class Mail.GraphMailBackend : Object, MailBackend {
             );
         }
         return added;
+    }
+
+    /* Headers of the Letter engines carry their previews already. */
+    public async HashTable<string, string>? store_missing_previews (
+        Account account,
+        Folder folder,
+        Cancellable? cancellable = null
+    ) throws Error {
+        return null;
     }
 
     public async int local_uid_count (

@@ -197,8 +197,10 @@ public partial class Mail.Window {
             if (important) {
                 if (folder.kind == FolderKind.IMPORTANT)
                     continue;
-                if (find_important_uid (message) == null)
+                if (find_important_uid (message) == null) {
                     dest_cache.add (message);
+                    this.people_cache_edits++;
+                }
                 var uids = new GenericArray<string> ();
                 uids.add (message.uid);
                 var copies = new GenericArray<Message> ();
@@ -215,6 +217,7 @@ public partial class Mail.Window {
                         && !(message.msgid_hash != 0 && dest_cache[j].msgid_hash == message.msgid_hash))
                         continue;
                     dest_cache.remove_index (j);
+                    this.people_cache_edits++;
                     break;
                 }
                 var uids = new GenericArray<string> ();

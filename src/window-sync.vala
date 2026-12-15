@@ -287,6 +287,7 @@ public partial class Mail.Window {
                 this.folder_sync_active = false;
                 if (this.folder_sync_pending_name == folder.full_name && serial == this.folder_sync_serial)
                     this.folder_sync_pending_name = null;
+                people_sync_settled ();
             }
             if (!this.tearing_down && !this.send_in_progress)
                 flush_parked_mail_check ();
@@ -993,9 +994,11 @@ public partial class Mail.Window {
                 return;
             finished = true;
             Utils.sync_log ("startup sync finished");
+            store_missing_previews.begin (account, cancellable);
         } finally {
             this.startup_sync_active = false;
             this.mailbox_bootstrapping = false;
+            people_sync_settled ();
             pop_background_status ();
             if (!this.tearing_down && !this.send_in_progress
                 && (finished || this.mail_check_parked || this.mail_check_wanted))
@@ -1054,6 +1057,13 @@ public partial class Mail.Window {
     }
 
     private void restore_folder_selection () {
+        if (this.people_button.active) {
+            open_people_view (this.selected_folder != null && this.selected_folder.is_people_view
+                ? this.selected_folder
+                : ensure_people_all_folder ());
+            return;
+        }
+
         FolderRow? inbox = null;
         FolderRow? first = null;
 
@@ -1083,12 +1093,16 @@ public partial class Mail.Window {
         if (folder_row == null)
             return;
 
-        this.selected_folder = folder_row.folder;
+        open_folder (folder_row.folder);
+    }
+
+    private void open_folder (Folder folder) {
+        this.selected_folder = folder;
         if (is_searching)
             clear_search_state ();
 
-        this.conversation_title.title = folder_row.folder.name;
-        this.conversation_title.subtitle = folder_counts_label (folder_row.folder);
+        this.conversation_title.title = folder.name;
+        this.conversation_title.subtitle = folder_counts_label (folder);
         apply_offline_heading ();
         var keep_uid = this.pending_select_uid;
         this.pending_select_uid = null;
@@ -1103,14 +1117,18 @@ public partial class Mail.Window {
         } else {
             this.open_message_uid = keep_uid;
             this.open_content = null;
-            this.open_message = find_cached_message (this.selected_account, folder_row.folder, keep_uid);
+            /* People views hold no cache of their own; the caller already set
+             * the message it wants selected. */
+            var found = find_cached_message (this.selected_account, folder, keep_uid);
+            if (found != null || !folder.is_people_view)
+                this.open_message = found;
             cancel_mark_seen ();
         }
 
         /* Paint optimistic moves synchronously so the destination is never
          * empty while the async disk/Camel path catches up. */
-        paint_optimistic_destination (folder_row.folder);
-        load_messages.begin (folder_row.folder);
+        paint_optimistic_destination (folder);
+        load_messages.begin (folder);
     }
 
     private void paint_optimistic_destination (Folder folder) {
@@ -1150,6 +1168,10 @@ public partial class Mail.Window {
         }
         if (folder.is_bookmarks_view) {
             show_bookmarked_messages ();
+            return;
+        }
+        if (folder.is_people_view) {
+            show_people_messages ();
             return;
         }
         if (folder.is_gmail_namespace) {

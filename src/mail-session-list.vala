@@ -505,13 +505,131 @@ public partial class Mail.MailSession {
         return uids;
     }
 
-    public void index_cached_body (Account account, Folder folder, string uid, string? plain_text) {
+    private void index_cached_body (
+        Account account,
+        Folder folder,
+        Camel.Folder camel_folder,
+        string uid,
+        string? plain_text
+    ) {
         this.body_text_index.add (
             account.source_uid ?? account.uid,
             folder.full_name,
             uid,
             plain_text
         );
+        var preview = Utils.preview_from_text (plain_text);
+        if (preview != null)
+            preview = store_preview (camel_folder, uid, preview);
+        if (preview != null)
+            preview_ready (account, folder, uid, preview);
+    }
+
+    /* IMAP servers rarely send previews. One made from the body goes into
+     * Camel's summary, so every later header load already has it. Returns
+     * the preview Camel now holds: the one it had wins. */
+    private static string? store_preview (Camel.Folder camel_folder, string uid, string preview) {
+        var info = camel_folder.get_message_info (uid);
+        if (info == null)
+            return null;
+        var known = info.get_preview ();
+        if (known != null && known.length > 0)
+            return known;
+        info.set_preview (preview);
+        return preview;
+    }
+
+    /* Bodies cached before previews were stored got none. Once per folder,
+     * make them from the bodies on disk (offline only). Returns uid → preview
+     * of the mail that got one; null when the folder was done before. */
+    public async HashTable<string, string>? store_missing_previews (
+        Account account,
+        Folder folder,
+        Cancellable? cancellable = null
+    ) throws Error {
+        ensure_previews_done_loaded ();
+        var done_key = prefetch_cursor_key (account, folder);
+        if (folder.is_virtual_view || this.previews_done.contains (done_key))
+            return null;
+
+        var camel_folder = yield open_camel_folder (account, folder, cancellable);
+        var stored = new HashTable<string, string> (str_hash, str_equal);
+        var uids = folder_list_uids (camel_folder);
+        for (uint i = 0; i < uids.length; i++) {
+            if (cancellable != null && cancellable.is_cancelled ())
+                return stored;
+            if (i % 64 == 63) {
+                Idle.add (store_missing_previews.callback, Priority.LOW);
+                yield;
+            }
+            var uid = uids[i];
+            var info = camel_folder.get_message_info (uid);
+            if (info == null)
+                continue;
+            /* Letter's header list may still lack a preview Camel has. */
+            var known = info.get_preview ();
+            if (known != null && known.length > 0) {
+                stored.set (uid, known);
+                continue;
+            }
+            if (!message_body_file_exists (camel_folder, uid))
+                continue;
+            var mime = message_from_local_cache (camel_folder, uid);
+            if (mime == null || MessageContent.mime_body_incomplete (mime)
+                || MessageContent.mime_unready_shell (mime))
+                continue;
+            var preview = Utils.preview_from_text (MessageContent.from_mime (uid, mime).plain_text);
+            if (preview == null)
+                continue;
+            info.set_preview (preview);
+            stored.set (uid, preview);
+            /* Parsing a body is the slow part: one per main loop turn. */
+            Idle.add (store_missing_previews.callback, Priority.LOW);
+            yield;
+        }
+
+        camel_folder.get_folder_summary ()?.save ();
+        this.previews_done.set (done_key, 1);
+        save_previews_done ();
+        Utils.sync_log ("previews stored “%s” +%u (of %u camel uids)".printf (
+            folder.name,
+            stored.size (),
+            uids.length
+        ));
+        return stored;
+    }
+
+    private HashTable<string, uint8>? previews_done;
+
+    private static string previews_done_file () {
+        /* "previews" was written by a pass that skipped Camel's own previews. */
+        return Path.build_filename (prefetch_cursor_cache_dir (), "previews-2");
+    }
+
+    private void ensure_previews_done_loaded () {
+        if (this.previews_done != null)
+            return;
+        this.previews_done = new HashTable<string, uint8> (str_hash, str_equal);
+        try {
+            var key = new KeyFile ();
+            key.load_from_file (previews_done_file (), KeyFileFlags.NONE);
+            foreach (var entry in key.get_keys ("done"))
+                this.previews_done.set (entry, 1);
+        } catch (Error e) {
+            /* Missing file: no folder done yet. */
+        }
+    }
+
+    private void save_previews_done () {
+        var key = new KeyFile ();
+        foreach (var entry in this.previews_done.get_keys ())
+            key.set_boolean ("done", entry, true);
+        try {
+            DirUtils.create_with_parents (prefetch_cursor_cache_dir (), 0700);
+            key.save_to_file (previews_done_file ());
+        } catch (Error e) {
+            debug ("Could not write stored previews: %s", e.message);
+        }
     }
 
     /* Index MIME already on disk that is not yet in BodyTextIndex (beyond tip

@@ -23,6 +23,16 @@ public partial class Mail.Window {
         return null;
     }
 
+    private void on_preview_ready (Account account, Folder folder, string uid, string preview) {
+        var message = find_cached_message (account, folder, uid);
+        if (message == null || (message.preview != null && message.preview.length > 0))
+            return;
+
+        message.preview = preview;
+        queue_header_list_cache_save (account, folder, this.message_cache.get (message_cache_key (account, folder)));
+        conversation_for_message (message)?.refresh ();
+    }
+
     private Conversation? conversation_for_message (Message message) {
         for (uint i = 0; i < this.message_store.n_items; i++) {
             var conversation = this.message_store.get_item (i) as Conversation;
@@ -33,6 +43,9 @@ public partial class Mail.Window {
     }
 
     private void open_notified_message (Folder folder, string uid) {
+        if (this.people_button.active && open_notified_person (folder, uid))
+            return;
+
         FolderRow? row = null;
         for (int i = 0; this.folder_list.get_row_at_index (i) != null; i++) {
             var candidate = this.folder_list.get_row_at_index (i) as FolderRow;

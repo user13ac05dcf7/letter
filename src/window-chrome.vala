@@ -38,6 +38,10 @@ public partial class Mail.Window {
             show_bookmarked_messages ();
             return;
         }
+        if (folder.is_people_view) {
+            show_people_messages ();
+            return;
+        }
 
         var cache = this.message_cache.get (message_cache_key (account, folder));
         if (cache == null) {
@@ -52,6 +56,10 @@ public partial class Mail.Window {
         var folder = this.selected_folder;
         if (folder == null)
             return;
+        if (folder.is_people_view) {
+            highlight_selected_person ();
+            return;
+        }
 
         for (int i = 0; this.folder_list.get_row_at_index (i) != null; i++) {
             var row = this.folder_list.get_row_at_index (i) as FolderRow;
@@ -149,6 +157,22 @@ public partial class Mail.Window {
         return this.selected_folder;
     }
 
+    /* In the People view a notification opens the sender's conversation
+     * instead of switching to the folder the mail landed in. */
+    private bool open_notified_person (Folder folder, string uid) {
+        var account = this.selected_account;
+        var message = account != null ? find_cached_message (account, folder, uid) : null;
+        if (message == null)
+            return false;
+
+        var people = people_index (account).counterparts (message);
+        var target = people.length > 0 ? person_folder (people[0]) : ensure_people_all_folder ();
+        this.pending_select_uid = uid;
+        this.open_message = message;
+        open_people_view (target);
+        return true;
+    }
+
     private bool is_current_folder (Folder folder) {
         return this.selected_folder != null && this.selected_folder.full_name == folder.full_name;
     }
@@ -176,6 +200,7 @@ public partial class Mail.Window {
         this.selected_account = account;
         this.selected_folder = null;
         this.bookmarks_folder = null;
+        clear_people ();
         clear_search_state ();
         this.settings.set_string ("last-account-uid", account.source_uid ?? account.uid);
         this.folder_title.title = account.display_name;

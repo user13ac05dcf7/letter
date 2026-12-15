@@ -534,6 +534,7 @@ public partial class Mail.Window {
             Utils.sync_log ("scheduled sync finished");
         } finally {
             this.scheduled_sync_active = false;
+            people_sync_settled ();
             this.sync_log_name = "startup sync";
             pop_background_status ();
             if (!this.tearing_down && !this.send_in_progress)
@@ -659,6 +660,10 @@ public partial class Mail.Window {
         }
         if (folder.is_bookmarks_view) {
             show_bookmarked_messages ();
+            return;
+        }
+        if (folder.is_people_view) {
+            show_people_messages (true);
             return;
         }
 

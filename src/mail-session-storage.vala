@@ -84,7 +84,7 @@ public partial class Mail.MailSession {
             && !MessageContent.mime_unready_shell (mime)) {
             var content = MessageContent.from_mime (uid, mime);
             remember_body_cache (key, content);
-            index_cached_body (account, folder, uid, content.plain_text);
+            index_cached_body (account, folder, camel_folder, uid, content.plain_text);
         }
     }
 
@@ -102,7 +102,7 @@ public partial class Mail.MailSession {
         if (mime == null)
             return;
         var content = MessageContent.from_mime (uid, mime);
-        this.body_text_index.add (account_uid, folder.full_name, uid, content.plain_text);
+        index_cached_body (account, folder, camel_folder, uid, content.plain_text);
     }
 
     private static bool is_missing_on_server (Error error) {

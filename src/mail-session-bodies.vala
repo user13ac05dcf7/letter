@@ -197,7 +197,7 @@ public partial class Mail.MailSession {
         Utils.sync_log ("open body “%s” uid=%s from disk (no wait)".printf (folder.name, uid));
         this.pinned_body_key = key;
         remember_body_cache (key, fetched);
-        index_cached_body (account, folder, uid, fetched.plain_text);
+        index_cached_body (account, folder, camel_folder, uid, fetched.plain_text);
         return fetched;
     }
 
@@ -370,7 +370,7 @@ public partial class Mail.MailSession {
         }
         this.pinned_body_key = key;
         remember_body_cache (key, fetched);
-        index_cached_body (account, folder, uid, fetched.plain_text);
+        index_cached_body (account, folder, camel_folder, uid, fetched.plain_text);
         release_transient_memory ();
         return fetched;
     }

@@ -77,6 +77,8 @@ public partial class Mail.Window : Adw.ApplicationWindow {
     [GtkChild]
     private unowned Adw.WindowTitle folder_title;
     [GtkChild]
+    private unowned Gtk.ToggleButton people_button;
+    [GtkChild]
     private unowned Adw.Bin folder_bin;
     [GtkChild]
     private unowned Adw.StatusPage no_folders_page;
@@ -151,6 +153,36 @@ public partial class Mail.Window : Adw.ApplicationWindow {
     private MessageDragPayload? active_message_drag;
     private Gtk.ListBox account_list;
     private Gtk.ListBox folder_list;
+    private Gtk.Box people_box;
+    private Gtk.SearchEntry people_filter;
+    private Gtk.ListView people_list;
+    private PeopleModel people_model;
+    private Folder? people_all_folder;
+    private HashTable<string, Folder> person_folders;
+    /* Kept between rebuilds so a sync step or a read flag updates the rows
+     * in place instead of replacing the whole list. */
+    /* The mail behind the People view and each person's share of it, so
+     * switching people needs no pass over every folder. */
+    private GenericArray<Message>? people_source;
+    private HashTable<string, GenericArray<Message>> people_mail;
+    private uint people_source_stamp;
+    /* Thread lookups for the People view, and what they were built from. */
+    private ThreadIndex? people_threads;
+    private uint people_threads_stamp;
+    private uint people_refresh_source;
+    /* The queued refresh waits for sync, and how long the last one took. */
+    private bool people_refresh_waits;
+    private int64 people_refresh_cost;
+    private int64 people_refresh_ended;
+    /* Header caches edited in place, not replaced: lets a People rebuild
+     * tell flag changes from mail that came or went without a pass over
+     * every message. */
+    private uint people_cache_edits;
+    /* While the header lists load from disk at startup, the People view
+     * shows the people saved last time instead of grouping a partial cache. */
+    private bool people_preloading;
+    private uint people_cache_print;
+    private int64 people_collected_at;
     private Gtk.ListView message_list;
     private GLib.ListStore message_store;
     private Gtk.MultiSelection message_selection;
@@ -208,6 +240,9 @@ public partial class Mail.Window : Adw.ApplicationWindow {
     private HashTable<string, GenericArray<Message>> message_cache;
     private HashTable<string, int64?> message_cache_touched;
     private HashTable<string, uint> header_cache_save_sources;
+    /* Writes of each header list on disk, by path, so lookups built from
+     * them can tell they changed. */
+    private static HashTable<string, uint>? header_list_cache_writes;
     private HashTable<string, GenericArray<Folder>> folder_tree_cache;
     private Gtk.PopoverMenu? context_menu;
     private SimpleActionGroup? context_actions;
@@ -476,6 +511,7 @@ public partial class Mail.Window : Adw.ApplicationWindow {
         this.header_count_high_water = new HashTable<string, uint> (str_hash, str_equal);
         this.message_reader = new MessageReader ();
         this.message_reader.set_contacts (app.contacts);
+        app.contacts.contacts_changed.connect (on_contacts_changed);
         this.message_reader.invitation_respond.connect ((invitation, status) => {
             respond_invitation.begin (invitation, status);
         });
@@ -575,6 +611,40 @@ public partial class Mail.Window : Adw.ApplicationWindow {
             return on_folder_key_pressed (keyval);
         });
         this.folder_list.add_controller (folder_keys);
+
+        this.person_folders = new HashTable<string, Folder> (str_hash, str_equal);
+        this.people_mail = new HashTable<string, GenericArray<Message>> (str_hash, str_equal);
+        this.people_model = new PeopleModel ();
+        var people_factory = new Gtk.SignalListItemFactory ();
+        people_factory.setup.connect (on_person_item_setup);
+        people_factory.bind.connect (on_person_item_bind);
+        people_factory.unbind.connect (on_person_item_unbind);
+        this.people_list = new Gtk.ListView (this.people_model.selection, people_factory) {
+            hexpand = true,
+            single_click_activate = false,
+        };
+        this.people_list.add_css_class ("navigation-sidebar");
+        this.people_list.add_css_class ("folder-list");
+        this.people_list.activate.connect (on_person_activated);
+        this.people_filter = new Gtk.SearchEntry () {
+            placeholder_text = _("Filter People"),
+            margin_start = 8,
+            margin_end = 8,
+            margin_top = 6,
+            margin_bottom = 2,
+        };
+        this.people_filter.search_changed.connect (on_people_filter_changed);
+        this.people_box = new Gtk.Box (Gtk.Orientation.VERTICAL, 0);
+        this.people_box.append (this.people_filter);
+        this.people_box.append (new Gtk.ScrolledWindow () {
+            hscrollbar_policy = Gtk.PolicyType.NEVER,
+            hexpand = true,
+            vexpand = true,
+            child = this.people_list,
+        });
+        this.people_button.active = this.settings.get_boolean ("show-people");
+        this.people_button.toggled.connect (on_people_toggled);
+        sync_people_button ();
 
         this.message_store = new ListStore (typeof (Conversation));
         this.message_selection = new Gtk.MultiSelection (this.message_store);
@@ -1110,6 +1180,7 @@ public partial class Mail.Window : Adw.ApplicationWindow {
             this.mail_session.draft_saved.connect (on_draft_saved);
             this.mail_session.draft_removed.connect (on_draft_removed);
             this.mail_session.transfer_failed.connect (on_transfer_failed);
+            this.mail_session.preview_ready.connect (on_preview_ready);
             bind_reader_mailbox ();
             ensure_outbox_store ();
             restore_mutation_registry ();
@@ -1461,6 +1532,9 @@ public partial class Mail.Window : Adw.ApplicationWindow {
             this.mail_session.draft_removed.disconnect (on_draft_removed);
             this.mail_session.transfer_failed.disconnect (on_transfer_failed);
         }
+        var app = get_application () as Application;
+        if (app != null)
+            app.contacts.contacts_changed.disconnect (on_contacts_changed);
     }
 }
 

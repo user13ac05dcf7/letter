@@ -554,6 +554,7 @@ public class Mail.ImapMailBackend : Object, MailBackend {
                 uid = uid,
                 subject = decode_rfc2047 (h.subject) ?? _("(No subject)"),
                 from = format_from_display (from_raw),
+                from_header = from_raw,
                 to = to_raw,
                 to_header = to_raw.length > 0 ? to_raw : null,
                 date = date,
@@ -798,6 +799,15 @@ public class Mail.ImapMailBackend : Object, MailBackend {
             );
         }
         return added;
+    }
+
+    /* Headers of the Letter engines carry their previews already. */
+    public async HashTable<string, string>? store_missing_previews (
+        Account account,
+        Folder folder,
+        Cancellable? cancellable = null
+    ) throws Error {
+        return null;
     }
 
     public async int local_uid_count (

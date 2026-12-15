@@ -43,6 +43,9 @@ public interface Mail.MailBackend : Object {
     public signal void draft_saved (Account account, Message? draft, string? replaced_uid);
     public signal void draft_removed (Account account, Folder folder, string uid);
     public signal void transfer_failed (Account account, Folder from, GenericArray<string> uids, string error);
+    /* A body reached the local cache. IMAP servers rarely send previews, so the
+     * message list takes them from here. */
+    public signal void preview_ready (Account account, Folder folder, string uid, string preview);
 
     public abstract async GenericArray<Folder> list_folders (
         Account account,
@@ -75,6 +78,17 @@ public interface Mail.MailBackend : Object {
         Account account,
         Folder folder,
         uint max_new = 500,
+        Cancellable? cancellable = null
+    ) throws Error;
+
+    /**
+     * Previews for mail whose bodies were cached before previews were stored:
+     * uid → preview of the mail that got one; null when nothing is to be done
+     * (done before, or the engine already carries previews with its headers).
+     */
+    public abstract async HashTable<string, string>? store_missing_previews (
+        Account account,
+        Folder folder,
         Cancellable? cancellable = null
     ) throws Error;
 

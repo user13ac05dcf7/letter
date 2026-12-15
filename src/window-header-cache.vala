@@ -29,6 +29,8 @@ public partial class Mail.Window {
         n += estimate_str_bytes (message.search_blob);
         n += estimate_str_bytes (message.from_blob);
         n += estimate_str_bytes (message.to_blob);
+        n += estimate_str_bytes (message.from_address);
+        n += estimate_str_bytes (message.recipient_addresses);
         n += estimate_str_bytes (message.conversation_key);
         if (message.msgid_refs != null && message.msgid_refs.length > 0)
             n += (size_t) message.msgid_refs.length * 8;
@@ -300,6 +302,10 @@ public partial class Mail.Window {
         if (conversation_key.length == 0)
             conversation_key = null;
         var refs_raw = parts.length > 10 ? parts[10] : "";
+        /* Columns 11 and 12 were added for the People view; older caches
+         * leave them out until the folder is written again. */
+        var from_address = parts.length > 11 ? header_cache_unescape (parts[11]) : "";
+        var recipient_addresses = parts.length > 12 ? header_cache_unescape (parts[12]) : "";
 
         /* Graph once stored "Name <email>" in the index; strip for list UI
          * (Camel parity) while keeping raw for search + Sent harvest. */
@@ -341,6 +347,7 @@ public partial class Mail.Window {
             msgid_hash = uint64.parse (parts[3]),
             subject = subject,
             from = from,
+            from_header = from_raw.contains ("@") ? from_raw : null,
             to = to,
             cc = cc,
             to_header = to_header,
@@ -353,6 +360,8 @@ public partial class Mail.Window {
             list_address = msg_outgoing && to.length > 0 ? to : from,
             from_blob = from_blob.str,
             to_blob = to_blob.str,
+            from_address = from_address.length > 0 ? from_address : null,
+            recipient_addresses = recipient_addresses.length > 0 ? recipient_addresses : null,
             search_blob = search.str,
         };
     }
@@ -819,6 +828,8 @@ public partial class Mail.Window {
             if (message.local_only)
                 flags |= 1 << 5;
 
+            /* Saved with the row, so the next start has People without a parse. */
+            Utils.fill_people_addresses (message);
             builder.append (message.uid);
             builder.append_c ('\t');
             builder.append (message.date.to_string ());
@@ -846,9 +857,16 @@ public partial class Mail.Window {
             builder.append (header_cache_escape (message.conversation_key));
             builder.append_c ('\t');
             builder.append (format_msgid_refs (message.msgid_refs));
+            builder.append_c ('\t');
+            builder.append (header_cache_escape (message.from_address));
+            builder.append_c ('\t');
+            builder.append (header_cache_escape (message.recipient_addresses));
             builder.append_c ('\n');
         }
 
+        if (header_list_cache_writes == null)
+            header_list_cache_writes = new HashTable<string, uint> (str_hash, str_equal);
+        header_list_cache_writes.set (path, header_list_cache_writes.get (path) + 1);
         try {
             FileUtils.set_contents (path, builder.str);
             Utils.sync_log_detail ("disk header cache wrote “%s” (%u headers)".printf (

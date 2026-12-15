@@ -171,6 +171,8 @@ public partial class Mail.Window {
             queue_conversation_refresh ();
         maybe_harvest_sent_recipients (account, folder, visible);
         sync_bookmarks_folder ();
+        if (PeopleIndex.brings_new_mail (folder, visible, known))
+            people_mail_arrived ();
         sync_important_markers ();
         if (announce_arrivals && known.length > 0)
             notify_new_arrivals (account, folder, visible, known);
@@ -967,6 +969,7 @@ public partial class Mail.Window {
             )
         );
         this.camel_align_busy = false;
+        people_sync_settled ();
         this.camel_align_name = null;
         this.camel_align_full_name = null;
         this.camel_align_cancellable = null;
@@ -1235,6 +1238,13 @@ public partial class Mail.Window {
             return;
 
         var folder = this.selected_folder;
+        /* The People view has its own debounced refresh, which keeps the
+         * scroll position; queueing a second render here doubled the work
+         * of every sync step and jumped the list back to the top. */
+        if (folder.is_people_view && this.people_button.active) {
+            queue_people_refresh ();
+            return;
+        }
         if (showing_this_folder (folder) && open_folder_list_is_large ()) {
             if (this.conversation_grouping
                 && this.conversation_grouping_folder == folder.full_name) {
