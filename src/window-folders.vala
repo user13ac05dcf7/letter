@@ -19,11 +19,26 @@ public partial class Mail.Window {
             return;
         }
 
+        /* Only Letter's engine reads mail. An Online Accounts entry not on it
+         * yet is switching over (see Application.link_goa_accounts); Exchange
+         * never will. */
+        if (!Account.is_letter_engine_backend (current.backend_name)) {
+            if (current.kind == AccountKind.EXCHANGE) {
+                show_folder_status (
+                    _("Exchange Is Not Supported"),
+                    _("Letter’s engine does not speak Exchange (EWS). For Exchange Online, add the account as Microsoft 365 in Online Accounts; for an Exchange server, add it as IMAP if the server allows it.")
+                );
+            } else {
+                show_folder_status (
+                    _("Moving to Letter’s Engine"),
+                    _("Letter is taking over the mail of “%s”. It appears here in a moment.").printf (current.display_name)
+                );
+            }
+            return;
+        }
+
         if (this.mail_session == null) {
-            show_folder_status (
-                _("Evolution Data Server Unavailable"),
-                _("Letter needs the same data server used by Calendar and Contacts.")
-            );
+            show_folder_status (_("Loading Folders"), "");
             return;
         }
 
@@ -41,28 +56,6 @@ public partial class Mail.Window {
             _("Select a Folder"),
             _("Messages from the selected folder will appear here.")
         );
-
-        /* Brand-new Online Accounts entries need a moment before EDS publishes
-         * the Camel mail source and folder list. Letter IMAP Identity accounts
-         * have no source_uid — skip the EDS wait. */
-        if (current.has_mail
-            && !Account.is_letter_engine_backend (current.backend_name)
-            && (current.source_uid == null || current.source_uid.length == 0)) {
-            this.no_folders_page.description = Markup.escape_text (
-                _("Preparing mail for “%s”…").printf (current.display_name)
-            );
-            show_folder_loading ();
-            current = yield wait_for_mail_source (current, cancellable);
-            if (cancellable.is_cancelled () || !is_current_account (current))
-                return;
-            if (current.source_uid == null || current.source_uid.length == 0) {
-                show_folder_status (
-                    _("Mail Account Not Ready"),
-                    _("Evolution Data Server has not published this account yet. Try again in a moment.")
-                );
-                return;
-            }
-        }
 
         try {
             var local = yield this.mail_session.list_folders (current, cancellable, false);
@@ -121,29 +114,6 @@ public partial class Mail.Window {
                 timeout = 5,
             });
         }
-    }
-
-    private async Account wait_for_mail_source (Account account, Cancellable? cancellable) {
-        for (int attempt = 0; attempt < 45; attempt++) {
-            if (cancellable != null && cancellable.is_cancelled ())
-                return account;
-
-            var live = live_account (account);
-            if (live != null) {
-                account = live;
-                if (this.selected_account != null && accounts_are_same (this.selected_account, account))
-                    this.selected_account = account;
-                if (account.source_uid != null && account.source_uid.length > 0)
-                    return account;
-            }
-
-            Timeout.add_seconds (1, () => {
-                wait_for_mail_source.callback ();
-                return Source.REMOVE;
-            });
-            yield;
-        }
-        return account;
     }
 
     private async GenericArray<Folder> list_folders_with_retry (
@@ -232,7 +202,7 @@ public partial class Mail.Window {
                             account.backend_name ?? "?"
                         )
                     );
-                    MailSession.delete_folder_tree_cache (key);
+                    MailCache.delete_folder_tree_cache (key);
                     continue;
                 }
                 foreach (var store_key in keys)
@@ -302,7 +272,7 @@ public partial class Mail.Window {
         out string? engine
     ) {
         engine = null;
-        var path = MailSession.folder_tree_cache_file (account_uid);
+        var path = MailCache.folder_tree_cache_file (account_uid);
         if (!FileUtils.test (path, FileTest.IS_REGULAR))
             return null;
 
@@ -354,7 +324,7 @@ public partial class Mail.Window {
         string? engine
     ) {
         try {
-            File.new_for_path (MailSession.folder_tree_cache_dir ()).make_directory_with_parents ();
+            File.new_for_path (MailCache.folder_tree_cache_dir ()).make_directory_with_parents ();
         } catch (Error e) {
             if (!(e is IOError.EXISTS)) {
                 debug ("Could not create folder tree cache dir: %s", e.message);
@@ -380,7 +350,7 @@ public partial class Mail.Window {
                 key.set_integer (group, "indent", (int) folder.indent);
                 key.set_integer (group, "flags", (int) folder.flags);
             }
-            key.save_to_file (MailSession.folder_tree_cache_file (account_uid));
+            key.save_to_file (MailCache.folder_tree_cache_file (account_uid));
         } catch (Error e) {
             debug ("Could not write folder tree cache: %s", e.message);
         }
@@ -392,6 +362,10 @@ public partial class Mail.Window {
         bool restore,
         Cancellable cancellable
     ) {
+        /* The header lists load only after the first frame. A People refresh
+         * before that would find no mail and save an empty list. */
+        if (restore)
+            this.people_preloading = account.has_mail;
         show_sidebar_list ();
         apply_folder_tree (folders);
         remember_folder_tree (account, folders);
@@ -447,15 +421,27 @@ public partial class Mail.Window {
             yield preload_all_header_lists_from_disk (account, cancellable);
         } finally {
             this.people_preloading = false;
+            queue_people_refresh ();
             hide_sync_status (token);
         }
         /* Server work starts only after the cached tree and lists are shown. */
         this.folder_clicks_sync = true;
+        if (cancellable.is_cancelled () || !is_current_account (account))
+            return;
+        /* The cache is on screen. Left true, a re-selected account (timer
+         * path, no I1) kept new-mail notifications off for good. */
+        this.mailbox_bootstrapping = false;
+        open_pending_notification (account);
+        var s = current_sync ();
+        if (s == null)
+            return;
         var session_key = account.source_uid ?? account.uid;
+        uint cursor;
         if (session_key != null
             && session_key.length > 0
-            && this.startup_sync_done_accounts.contains (session_key)) {
-            /* Re-select in the same session: I3 (timer), not another I1. */
+            && this.startup_sync_done_accounts.contains (session_key)
+            && !load_sync_cursor (account, out cursor)) {
+            /* Re-select after a finished I1 in this session: I3 (timer). */
             Utils.sync_log (
                 "account switch “%s” — startup already done this session, timer sync".printf (
                     account.display_name
@@ -464,9 +450,7 @@ public partial class Mail.Window {
             schedule_mail_check.begin (false);
             return;
         }
-        if (session_key != null && session_key.length > 0)
-            this.startup_sync_done_accounts.set (session_key, 1);
-        yield startup_refresh (cancellable);
+        yield startup_refresh (s);
     }
 
     private async void preload_all_header_lists_from_disk (Account account, Cancellable cancellable) {
@@ -534,21 +518,24 @@ public partial class Mail.Window {
         ));
     }
 
-    private static string sync_cursor_path () {
+    /* One cursor per account: where its I1 header walk stopped. */
+    private static string sync_cursor_dir () {
         return Path.build_filename (
             Environment.get_user_data_dir (),
             "letter",
-            "sync-cursor"
+            "sync-cursors"
         );
     }
 
-    /* phase is "headers" or "bodies". Index is the next folder in that wave. */
-    private void save_sync_cursor (Account account, string phase, uint index) {
-        var path = sync_cursor_path ();
-        var uid = account.source_uid ?? account.uid;
+    private static string sync_cursor_path (Account account) {
+        var uid = account.source_uid ?? account.uid ?? "";
+        return Path.build_filename (sync_cursor_dir (), Uri.escape_string (uid, null, false));
+    }
+
+    /* index is the next folder of the I1 order. */
+    private void save_sync_cursor (Account account, uint index) {
         try {
-            var dir = File.new_for_path (Path.get_dirname (path));
-            dir.make_directory_with_parents ();
+            File.new_for_path (sync_cursor_dir ()).make_directory_with_parents ();
         } catch (Error e) {
             if (!(e is IOError.EXISTS)) {
                 Utils.sync_log ("startup sync cursor dir: %s".printf (e.message));
@@ -556,67 +543,60 @@ public partial class Mail.Window {
             }
         }
         try {
-            FileUtils.set_contents (path, "%s\n%s\n%u\n".printf (uid, phase, index));
+            FileUtils.set_contents (sync_cursor_path (account), "headers\n%u\n".printf (index));
         } catch (Error e) {
             Utils.sync_log ("startup sync cursor write: %s".printf (e.message));
         }
     }
 
-    private void clear_sync_cursor () {
+    private void clear_sync_cursor (Account account) {
         try {
-            File.new_for_path (sync_cursor_path ()).delete ();
+            File.new_for_path (sync_cursor_path (account)).delete ();
         } catch (Error e) {
-            /* Missing file is the steady state after a finished startup. */
-        }
-        try {
-            File.new_for_path (Path.build_filename (
-                Environment.get_user_data_dir (),
-                "letter",
-                "ingresso1-cursor"
-            )).delete ();
-        } catch (Error e) {
+            /* Missing file is the steady state after a finished walk. */
         }
     }
 
-    private bool load_sync_cursor (Account account, out string phase, out uint index) {
-        phase = "headers";
+    private bool load_sync_cursor (Account account, out uint index) {
         index = 0;
-        var path = sync_cursor_path ();
-        var migrated = false;
-        if (!FileUtils.test (path, FileTest.IS_REGULAR)) {
-            path = Path.build_filename (
-                Environment.get_user_data_dir (),
-                "letter",
-                "ingresso1-cursor"
-            );
-            if (!FileUtils.test (path, FileTest.IS_REGULAR))
-                return false;
-            migrated = true;
-        }
+        migrate_global_sync_cursor (account);
+        var path = sync_cursor_path (account);
+        if (!FileUtils.test (path, FileTest.IS_REGULAR))
+            return false;
         try {
             string text;
             FileUtils.get_contents (path, out text);
             var lines = text.split ("\n");
-            if (lines.length < 3)
+            if (lines.length < 2 || lines[0] != "headers")
                 return false;
-            var uid = account.source_uid ?? account.uid;
-            if (lines[0] != uid)
-                return false;
-            if (lines[1] != "headers" && lines[1] != "bodies")
-                return false;
-            phase = lines[1];
-            index = (uint) int.parse (lines[2]);
-            if (migrated) {
-                save_sync_cursor (account, phase, index);
-                try {
-                    File.new_for_path (path).delete ();
-                } catch (Error migrate_error) {
-                }
-            }
+            index = (uint) int.parse (lines[1]);
             return true;
         } catch (Error e) {
             Utils.sync_log ("startup sync cursor read: %s".printf (e.message));
             return false;
+        }
+    }
+
+    /* Letter up to 2.0 alpha kept one cursor for all accounts (sync-cursor,
+     * before that ingresso1-cursor): uid, phase, index. A bodies phase meant
+     * the headers were done, and bodies no longer have a cursor. */
+    private void migrate_global_sync_cursor (Account account) {
+        string[] names = { "sync-cursor", "ingresso1-cursor" };
+        foreach (var name in names) {
+            var path = Path.build_filename (Environment.get_user_data_dir (), "letter", name);
+            if (!FileUtils.test (path, FileTest.IS_REGULAR))
+                continue;
+            try {
+                string text;
+                FileUtils.get_contents (path, out text);
+                var lines = text.split ("\n");
+                if (lines.length < 3 || lines[0] != (account.source_uid ?? account.uid))
+                    continue;
+                if (lines[1] == "headers")
+                    save_sync_cursor (account, (uint) int.parse (lines[2]));
+                File.new_for_path (path).delete ();
+            } catch (Error e) {
+            }
         }
     }
 }

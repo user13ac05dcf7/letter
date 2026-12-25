@@ -254,45 +254,24 @@ public partial class Mail.Window : Adw.ApplicationWindow {
     private uint sync_source;
     /* Max Letter headers ever seen per folder — survives a false shrink. */
     private HashTable<string, uint> header_count_high_water;
-    /* Header refresh_info in flight. A short tip is left alone. A long
-     * until-done walk can be cut for send or the timer: each finished Graph
-     * page is already saved, so the next slice continues from that page. */
-    private bool camel_align_busy;
-    private string? camel_align_name;
-    private string? camel_align_full_name;
-    private Cancellable? camel_align_cancellable;
-    private uint camel_align_had_headers;
-    private bool camel_align_user_force;
-    private bool camel_align_until_done;
-    private string? last_align_error;
-    /* Send asked a long header walk to stop at the last saved page. */
-    private bool sync_yielded_for_send;
-    /* Opening a message asked a long Camel/IMAP header walk to stop at the
-     * last saved page; the walk resumes once the reader has settled. */
-    private bool sync_yielded_for_open;
-    /* Timer/F5 while a header slice or folder sync is running. */
-    private bool mail_check_parked;
-    private bool mail_check_parked_force_tree;
-    private bool mail_check_wanted;
+    /* Sync of the account on screen: header lane, flows, body lane.
+     * Replaced on every account switch (see sync-session.vala). */
+    private SyncSession? sync;
+    /* A notification of another account was clicked: open it once that
+     * account's folders are on screen. */
+    private string? pending_notification_kind;
+    private string? pending_notification_token;
+    private bool background_check_running;
     private bool mailbox_bootstrapping;
     private bool folder_tree_needs_refresh;
     /* False only while the first cached folder of this account is shown.
      * That open is startup sync. A later click is folder sync. */
     private bool folder_clicks_sync;
-    private bool startup_sync_active;
-    private bool scheduled_sync_active;
     /* Accounts that already ran I1 this process — re-select → timer (I3), not
      * another full startup cascade. */
     private HashTable<string, uint8> startup_sync_done_accounts;
-    private bool folder_sync_active;
-    private uint folder_sync_serial;
-    private uint folder_sync_running_serial;
-    private string? folder_sync_pending_name;
     private bool body_fetch_active;
     private bool send_in_progress;
-    /* startup sync opens the app, scheduled sync is the timer and F5,
-     * folder sync is a click, body fetch is one missing message body. */
-    private string sync_log_name = "startup sync";
     private HashTable<string, uint8> notified_uids;
     /* Aggregate sound: at most one beep per burst / mail-check cycle. */
     private int64 last_notification_sound_at;
@@ -414,12 +393,6 @@ public partial class Mail.Window : Adw.ApplicationWindow {
         /* Chrome icons apply at startup only — switching set asks for a restart. */
         apply_chrome_icons ();
 
-        if (Environment.get_variable ("LETTER_SKIP_GOA") == "1") {
-            this.account_source_hint_label.label = _(
-                "Letter Identity only (LETTER_SKIP_GOA). Add mail with Add Account — GNOME Online Accounts are ignored."
-            );
-        }
-
         default_width = this.settings.get_int ("window-width")
             .clamp (WINDOW_MIN_WIDTH, 4000);
         default_height = this.settings.get_int ("window-height")
@@ -443,7 +416,6 @@ public partial class Mail.Window : Adw.ApplicationWindow {
         } else {
             apply_account_sidebar (false);
         }
-        this.settings.changed["account-rail-enabled"].connect (apply_account_rail);
         this.settings.changed["account-rail"].connect (apply_account_rail);
         this.settings.changed["account-rail-color"].connect (apply_account_rail);
         this.settings.changed["account-avatars"].connect (fill_account_rail);
@@ -819,14 +791,9 @@ public partial class Mail.Window : Adw.ApplicationWindow {
             var folder = this.selected_folder;
             if (account == null || folder == null || folder.is_virtual_view)
                 return;
-            if (this.idle_cancellable == null)
-                this.idle_cancellable = new Cancellable ();
-            prefetch_folder_bodies.begin (
-                account,
-                folder,
-                this.idle_cancellable,
-                false
-            );
+            var s = current_sync ();
+            if (s != null)
+                queue_folder_bodies (s, folder, true);
         });
         restart_sync_timer ();
 
@@ -988,13 +955,17 @@ public partial class Mail.Window : Adw.ApplicationWindow {
             accounts.add (account);
         }
         Account.sort_for_display (accounts, this.settings.get_strv ("account-order"));
-        for (uint i = 0; i < accounts.length; i++)
-            this.account_list.append (new AccountRow (accounts[i]));
+        /* Letter accounts used only for calendars or contacts stay out of
+         * the mail list. */
+        for (uint i = 0; i < accounts.length; i++) {
+            if (accounts[i].has_mail || !accounts[i].is_letter_identity)
+                this.account_list.append (new AccountRow (accounts[i]));
+        }
 
         fill_account_rail ();
         this.contacts_view?.set_accounts (accounts);
         this.calendar_view?.set_accounts (accounts);
-        var letter_accounts = store_has_letter_engine (store);
+        var letter_accounts = store_has_letter_services (store);
         this.account_rail_separator.visible = letter_accounts;
         this.account_rail_modes.visible = letter_accounts;
         if (!letter_accounts && this.shell_stack != null) {
@@ -1039,7 +1010,7 @@ public partial class Mail.Window : Adw.ApplicationWindow {
             response = "declined";
             break;
         }
-        this.calendar_view.answer_invitation (account, invitation.graph_event_id, invitation.uid, response);
+        this.calendar_view.answer_invitation (account, invitation.graph_event_id, invitation.uid, response, invitation.ics);
         return true;
     }
 
@@ -1070,6 +1041,52 @@ public partial class Mail.Window : Adw.ApplicationWindow {
         default:
             return false;
         }
+    }
+
+    /** A toast that stays until dismissed; the caller updates its title. */
+    /* Accounts just switched to Letter's engine: their first header walk
+     * can take minutes on a big mailbox, with nothing on screen meanwhile. */
+    private Adw.Toast? first_mail_toast;
+    private GenericSet<string>? first_mail_waiting;
+
+    public void wait_for_first_mail (GenericArray<string> account_ids) {
+        if (account_ids.length == 0)
+            return;
+        this.first_mail_waiting = new GenericSet<string> (str_hash, str_equal);
+        for (uint i = 0; i < account_ids.length; i++)
+            this.first_mail_waiting.add (account_ids[i]);
+        this.first_mail_toast?.dismiss ();
+        this.first_mail_toast = show_lasting_toast (
+            _("Aligning the local cache with the server. Mail appears in a few minutes…"));
+        var toast = this.first_mail_toast;
+        Timeout.add_seconds (15 * 60, () => {
+            if (this.first_mail_toast == toast)
+                first_mail_done ();
+            return Source.REMOVE;
+        });
+    }
+
+    private void first_mail_seen (Account account) {
+        if (this.first_mail_waiting == null)
+            return;
+        if (account.uid != null)
+            this.first_mail_waiting.remove (account.uid);
+        if (account.source_uid != null)
+            this.first_mail_waiting.remove (account.source_uid);
+        if (this.first_mail_waiting.length == 0)
+            first_mail_done ();
+    }
+
+    private void first_mail_done () {
+        this.first_mail_waiting = null;
+        this.first_mail_toast?.dismiss ();
+        this.first_mail_toast = null;
+    }
+
+    public Adw.Toast show_lasting_toast (string message) {
+        var toast = new Adw.Toast (Markup.escape_text (message)) { timeout = 0 };
+        this.toast_overlay.add_toast (toast);
+        return toast;
     }
 
     public void show_toast (string message) {
@@ -1117,6 +1134,27 @@ public partial class Mail.Window : Adw.ApplicationWindow {
      * Drop the current MailBackend so the next accounts refresh opens the
      * right engine (IMAP-only vs Routing vs Camel) after a GOA preference change.
      */
+    public RoutingMailBackend? routing_backend {
+        get { return this.mail_session as RoutingMailBackend; }
+    }
+
+    /** Changes still queued for Camel go out before accounts leave it. */
+    public async bool flush_before_engine_switch () {
+        if (this.mail_session == null || !this.mail_session.has_pending_local_flushes ())
+            return true;
+        yield this.mail_session.flush_pending_local_changes_with_timeout (30);
+        return !this.mail_session.has_pending_local_flushes ();
+    }
+
+    /* A service turned off for an account: Letter's copy of its calendars
+     * or contacts goes (mail: Application wipes the library). */
+    public void forget_account_service (string account_id, AccountService service) {
+        if (service == AccountService.CALENDAR)
+            this.calendar_view?.forget_account (account_id);
+        else if (service == AccountService.CONTACTS)
+            this.contacts_view?.forget_account (account_id);
+    }
+
     public void release_mail_backend () {
         if (this.mail_session == null)
             return;
@@ -1163,49 +1201,25 @@ public partial class Mail.Window : Adw.ApplicationWindow {
     }
 
     private void ensure_mail_backend (AccountStore store) {
-        var has_engine = store_has_letter_engine (store);
-        if (this.mail_session == null) {
-            if (store.registry == null && !has_engine)
-                return;
-            this.mail_session = MailBackend.open_for_store (store.registry, has_engine);
-            if (has_engine)
-                message ("Window: RoutingMailBackend (Identity IMAP/Graph + optional Camel)");
-            else
-                message ("Window: using Camel MailSession (GOA/EDS)");
-            this.mail_session.folder_changed.connect (on_camel_folder_changed);
-            this.mail_session.headers_arrived.connect (on_headers_arrived);
-            this.mail_session.send_starting.connect (on_send_starting);
-            this.mail_session.send_finished.connect (on_send_finished);
-            this.mail_session.message_sent.connect (on_message_sent);
-            this.mail_session.draft_saved.connect (on_draft_saved);
-            this.mail_session.draft_removed.connect (on_draft_removed);
-            this.mail_session.transfer_failed.connect (on_transfer_failed);
-            this.mail_session.preview_ready.connect (on_preview_ready);
-            bind_reader_mailbox ();
-            ensure_outbox_store ();
-            restore_mutation_registry ();
+        if (this.mail_session != null || !store_has_letter_engine (store))
             return;
-        }
-
-        /* Already open — rebind if GOA was toggled and the shape no longer matches.
-         * A routing backend opened before EDS existed still needs its Camel session. */
-        var want_routing = has_engine;
-        var want_camel = store.registry != null && !has_engine;
-        var have_routing = this.mail_session is RoutingMailBackend;
-        var have_camel = this.mail_session is MailSession && !have_routing;
-        if (want_routing && have_routing) {
-            var routing = this.mail_session as RoutingMailBackend;
-            if (routing != null && store.registry != null && routing.attach_registry (store.registry)) {
-                routing.foreach_queued_move_hide ((account, from, uid) => {
-                    this.hidden_uids.set (hide_key (account, from, uid), 1);
-                });
-            }
-            return;
-        }
-        if (want_camel && have_camel)
-            return;
-        release_mail_backend ();
-        ensure_mail_backend (store);
+        this.mail_session = MailBackend.open_for_store ();
+        message ("Window: Letter mail engine (IMAP / Microsoft Graph)");
+        this.mail_session.folder_changed.connect (on_camel_folder_changed);
+        this.mail_session.headers_arrived.connect (on_headers_arrived);
+        this.mail_session.send_starting.connect (on_send_starting);
+        this.mail_session.send_finished.connect (on_send_finished);
+        this.mail_session.message_sent.connect (on_message_sent);
+        this.mail_session.draft_saved.connect (on_draft_saved);
+        this.mail_session.draft_removed.connect (on_draft_removed);
+        this.mail_session.transfer_failed.connect (on_transfer_failed);
+        bind_reader_mailbox ();
+        ensure_outbox_store ();
+        restore_mutation_registry ();
+        Idle.add (() => {
+            restore_unsaved_compose ();
+            return Source.REMOVE;
+        });
     }
 
     /* Reload soft moves/flags left on disk from a previous quit/crash and
@@ -1267,9 +1281,15 @@ public partial class Mail.Window : Adw.ApplicationWindow {
             return;
 
         var account = this.selected_account;
-        if (account == null || (account.source_uid ?? account.uid) != account_uid)
+        if (account == null || (account.source_uid ?? account.uid) != account_uid) {
+            /* Mail of an account not on screen (background check). */
+            defer_notification_to_account (kind, token, account_uid);
             return;
+        }
+        act_on_notification (account, kind, folder_name, uid);
+    }
 
+    private void act_on_notification (Account account, string kind, string folder_name, string uid) {
         var folder = folder_by_full_name (folder_name);
         var message = folder != null ? find_cached_message (account, folder, uid) : null;
         if (folder == null || message == null)
@@ -1313,8 +1333,11 @@ public partial class Mail.Window : Adw.ApplicationWindow {
         this.idle_cancellable?.cancel ();
         this.idle_cancellable = new Cancellable ();
 
-        if (this.selected_account != null && accounts_are_same (this.selected_account, account))
+        if (this.selected_account != null && accounts_are_same (this.selected_account, account)) {
+            this.sync?.retire ();
+            this.sync = null;
             load_folders.begin (account);
+        }
     }
 
     private void restore_account_selection (string? previous_uid) {
@@ -1366,6 +1389,18 @@ public partial class Mail.Window : Adw.ApplicationWindow {
             if (account == null || !account.has_mail)
                 continue;
             if (Account.is_letter_engine_backend (account.backend_name))
+                return true;
+        }
+        return false;
+    }
+
+    /* Calendars and contacts views: some Letter account syncs anything. */
+    private static bool store_has_letter_services (AccountStore store) {
+        for (uint i = 0; i < store.items.get_n_items (); i++) {
+            var account = store.items.get_item (i) as Account;
+            if (account == null || !Account.is_letter_engine_backend (account.backend_name))
+                continue;
+            if (account.has_mail || account.has_calendar || account.has_contacts)
                 return true;
         }
         return false;
@@ -1501,22 +1536,12 @@ public partial class Mail.Window : Adw.ApplicationWindow {
             this.message_action_refresh_source = 0;
         }
         this.idle_cancellable?.cancel ();
-        this.folder_sync_pending_name = null;
-        this.folder_sync_serial++;
-        this.mail_check_parked = false;
-        this.mail_check_parked_force_tree = false;
-        this.mail_check_wanted = false;
-        /* Quit is the only remaining mid-refresh cancel path. Prefer finishing
-         * the FORCE budget when possible; tearing down must still release Camel. */
-        if (this.camel_align_busy) {
-            Utils.sync_log_detail (
-                "quit: cancelling in-flight camel align “%s” (may leave Camel summary partial)".printf (
-                    this.camel_align_name ?? "?"
-                )
-            );
-        }
-        this.camel_align_cancellable?.cancel ();
-        end_camel_align_slice ();
+        /* Each finished page is already saved; the walk resumes next start. */
+        if (this.sync != null && this.sync.lane.busy)
+            Utils.sync_log_detail ("quit: cutting header slice “%s”".printf (
+                this.sync.lane.folder_name ?? "?"
+            ));
+        this.sync?.retire ();
 
         this.restoring_selection = true;
         this.message_list.factory = null;

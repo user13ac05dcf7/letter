@@ -105,6 +105,9 @@ void test_graph_delta_partial_update_keeps_fields () {
     var prior = msg ("A", 300, "Fattura dicembre");
     prior.from = "Ufficio";
     prior.preview = "In allegato";
+    prior.cc_header = "Carla <carla@example.com>";
+    prior.from_address = "ufficio@example.com";
+    prior.recipient_addresses = "anna@example.com,carla@example.com";
     var base_list = new GenericArray<Message> ();
     base_list.add (prior);
 
@@ -120,7 +123,28 @@ void test_graph_delta_partial_update_keeps_fields () {
     assert (merged[0].subject == "Fattura dicembre");
     assert (merged[0].from == "Ufficio");
     assert (merged[0].preview == "In allegato");
+    assert (merged[0].cc_header == "Carla <carla@example.com>");
+    assert (merged[0].from_address == "ufficio@example.com");
+    assert (merged[0].recipient_addresses == "anna@example.com,carla@example.com");
     assert (merged[0].date == 300);
+}
+
+/* New Cc from the server replaces the addresses read from the old one. */
+void test_graph_delta_new_cc_updates_people () {
+    var prior = msg ("A", 300);
+    prior.to_header = "Anna <anna@example.com>";
+    prior.recipient_addresses = "anna@example.com";
+    var base_list = new GenericArray<Message> ();
+    base_list.add (prior);
+
+    var change = new Message () { uid = "A", cc_header = "Carla <carla@example.com>" };
+    change.graph_fields = LetterGraph.HeaderField.PARSED | LetterGraph.HeaderField.CC;
+    var upserts = new GenericArray<Message> ();
+    upserts.add (change);
+
+    var merged = GraphMailBackend.apply_delta_merge (base_list, upserts, new GenericArray<string> ());
+    Utils.fill_people_addresses (merged[0]);
+    assert (merged[0].recipient_addresses == "anna@example.com,carla@example.com");
 }
 
 void test_graph_delta_adds_new () {
@@ -168,6 +192,7 @@ int main (string[] args) {
     Test.add_func ("/merge/imap/placeholder-until-server-copy", test_imap_placeholder_survives_until_server_copy);
     Test.add_func ("/merge/graph/delta-removes-only-listed", test_graph_delta_removes_only_listed);
     Test.add_func ("/merge/graph/delta-partial-keeps-fields", test_graph_delta_partial_update_keeps_fields);
+    Test.add_func ("/merge/graph/new-cc-updates-people", test_graph_delta_new_cc_updates_people);
     Test.add_func ("/merge/graph/delta-adds-new", test_graph_delta_adds_new);
     Test.add_func ("/merge/graph/delta-null-base", test_graph_delta_null_base);
     Test.add_func ("/merge/graph/tip-keeps-older-attachment", test_graph_tip_keeps_older_and_attachment);

@@ -7,8 +7,13 @@
 public class Mail.IdentityAccount : Object {
     public string id { get; set; }
     public string kind { get; set; default = "imap"; }
-    /** "password" (IMAP LOGIN) or "oauth2" (XOAUTH2). */
+    /**
+     * "password" (IMAP LOGIN), "oauth2" (XOAUTH2 with Letter's own client)
+     * or "goa" (XOAUTH2 with a token from GNOME Online Accounts).
+     */
     public string auth_method { get; set; default = "password"; }
+    /** GOA account id when auth_method is "goa". */
+    public string? goa_id { get; set; }
     /**
      * Local label in the account rail / Preferences — not the From: header.
      * e.g. “Gmail personale”.
@@ -28,6 +33,11 @@ public class Mail.IdentityAccount : Object {
     public uint smtp_port { get; set; default = 465; }
     public bool smtp_tls { get; set; default = true; }
     public bool enabled { get; set; default = true; }
+    /* What the user uses the account for in Letter. Calendars and contacts
+     * only count where Letter syncs them (can_calendar, can_contacts). */
+    public bool use_mail { get; set; default = true; }
+    public bool use_calendar { get; set; default = true; }
+    public bool use_contacts { get; set; default = true; }
     /**
      * Last Microsoft Graph scope string successfully consented for this
      * account (IdentityOAuth.MICROSOFT_GRAPH_SCOPE). Null/stale → in-place
@@ -35,8 +45,37 @@ public class Mail.IdentityAccount : Object {
      */
     public string? graph_scope_stamp { get; set; }
 
+    /** Signs in with XOAUTH2 — Letter's own OAuth or a GOA token (an
+     * IMAP/SMTP account of GOA signs in with its password instead). */
     public bool uses_oauth2 () {
-        return (this.auth_method ?? "password").down () == "oauth2";
+        var m = (this.auth_method ?? "password").down ();
+        return m == "oauth2" || (m == "goa" && !uses_goa_password ());
+    }
+
+    /** IMAP/SMTP account of GOA: servers and password come from GOA. */
+    public bool uses_goa_password () {
+        return uses_goa () && (this.kind ?? "imap").down () == "imap";
+    }
+
+    /** Gmail signed in through GOA (calendar and contacts by token). */
+    public bool is_goa_google () {
+        return uses_goa () && (this.kind ?? "").down () == "google";
+    }
+
+    /** The access token comes from GNOME Online Accounts. */
+    public bool uses_goa () {
+        return (this.auth_method ?? "password").down () == "goa";
+    }
+
+    /** Letter's engine syncs this account's calendars: Microsoft (Graph)
+     * and Gmail signed in through Online Accounts. */
+    public bool can_calendar () {
+        return is_goa_google () || to_account_backend () == "letter-graph";
+    }
+
+    /** Same providers as calendars. */
+    public bool can_contacts () {
+        return can_calendar ();
     }
 
     /** From: display name for outgoing mail. */
@@ -45,6 +84,15 @@ public class Mail.IdentityAccount : Object {
         if (s.length > 0)
             return s;
         return this.display_name ?? this.email ?? "";
+    }
+
+    private string to_account_backend () {
+        var k = (this.kind ?? "imap").down ();
+        /* A GOA token is a Graph token: GOA Microsoft accounts are Graph. */
+        if ((k == "microsoft" || k == "ms365")
+            && (IdentityOAuth.microsoft_mail_uses_graph () || uses_goa ()))
+            return "letter-graph";
+        return "letter-imap";
     }
 
     public Account to_account () {
@@ -65,23 +113,28 @@ public class Mail.IdentityAccount : Object {
 
         /* Omit nullables set to null (Vala `_g_free0 (NULL)`). source_uid must
          * be the Identity id — Utils.is_sendable / outbox keys require it. */
-        string backend = "letter-imap";
-        if ((k == "microsoft" || k == "ms365")
-            && IdentityOAuth.microsoft_mail_uses_graph ())
-            backend = "letter-graph";
+        var backend = to_account_backend ();
 
-        return new Account () {
+        var account = new Account () {
             uid = this.id,
             source_uid = this.id,
             display_name = this.display_name,
             email = this.email,
             kind = ak,
-            has_mail = this.enabled,
-            has_calendar = false,
-            has_contacts = false,
+            has_mail = this.enabled && this.use_mail,
+            has_calendar = this.enabled && can_calendar () && this.use_calendar,
+            has_contacts = this.enabled && can_contacts () && this.use_contacts,
             backend_name = backend,
             enabled = this.enabled,
+            use_mail = this.enabled && this.use_mail,
+            use_calendar = this.enabled && this.use_calendar,
+            use_contacts = this.enabled && this.use_contacts,
+            can_calendar = can_calendar (),
+            can_contacts = can_contacts (),
         };
+        if (uses_goa () && this.goa_id != null && this.goa_id.length > 0)
+            account.goa_id = this.goa_id;
+        return account;
     }
 }
 
@@ -151,6 +204,10 @@ public class Mail.IdentityCatalog : Object {
                 enabled = !o.has_member ("enabled") || o.get_boolean_member ("enabled"),
                 graph_scope_stamp = o.has_member ("graph_scope_stamp")
                     ? o.get_string_member ("graph_scope_stamp") : null,
+                goa_id = o.has_member ("goa_id") ? o.get_string_member ("goa_id") : null,
+                use_mail = !o.has_member ("use_mail") || o.get_boolean_member ("use_mail"),
+                use_calendar = !o.has_member ("use_calendar") || o.get_boolean_member ("use_calendar"),
+                use_contacts = !o.has_member ("use_contacts") || o.get_boolean_member ("use_contacts"),
             };
             catalog.accounts.add (acc);
         }
@@ -210,6 +267,23 @@ public class Mail.IdentityCatalog : Object {
             if (a.graph_scope_stamp != null && a.graph_scope_stamp.length > 0) {
                 builder.set_member_name ("graph_scope_stamp");
                 builder.add_string_value (a.graph_scope_stamp);
+            }
+            if (a.goa_id != null && a.goa_id.length > 0) {
+                builder.set_member_name ("goa_id");
+                builder.add_string_value (a.goa_id);
+            }
+            /* Written only when off: older catalogs mean "everything". */
+            if (!a.use_mail) {
+                builder.set_member_name ("use_mail");
+                builder.add_boolean_value (false);
+            }
+            if (!a.use_calendar) {
+                builder.set_member_name ("use_calendar");
+                builder.add_boolean_value (false);
+            }
+            if (!a.use_contacts) {
+                builder.set_member_name ("use_contacts");
+                builder.add_boolean_value (false);
             }
             builder.end_object ();
         }
@@ -297,6 +371,103 @@ public class Mail.IdentityCatalog : Object {
         return acc;
     }
 
+    public bool has_id (string id) {
+        for (uint i = 0; i < this.accounts.length; i++) {
+            if (this.accounts[i].id == id)
+                return true;
+        }
+        return false;
+    }
+
+    public IdentityAccount? find_by_email (string email) {
+        var want = email.down ();
+        for (uint i = 0; i < this.accounts.length; i++) {
+            var a = this.accounts[i];
+            if (a.email != null && a.email.down () == want)
+                return a;
+        }
+        return null;
+    }
+
+    /**
+     * Gmail through GNOME Online Accounts: GOA signs in, Letter's engine
+     * syncs. An existing Google row for the address switches over in place.
+     */
+    public IdentityAccount add_goa_google (string email, string display_name, string goa_id) {
+        var existing = find_by_email (email);
+        if (existing != null && (existing.kind ?? "").down () == "google") {
+            existing.auth_method = "goa";
+            existing.goa_id = goa_id;
+            existing.username = email;
+            existing.enabled = true;
+            return existing;
+        }
+        var acc = add_oauth_google (email, display_name);
+        acc.auth_method = "goa";
+        acc.goa_id = goa_id;
+        return acc;
+    }
+
+    /**
+     * Microsoft 365 / Outlook.com through GOA: GOA's token runs Letter's
+     * Graph engine. A row Letter signed in itself is left as it is.
+     */
+    public IdentityAccount add_goa_microsoft (string email, string display_name, string goa_id) {
+        var existing = find_by_email (email);
+        if (existing != null) {
+            var k = (existing.kind ?? "").down ();
+            if ((k == "microsoft" || k == "ms365") && existing.uses_goa ()) {
+                existing.goa_id = goa_id;
+                existing.enabled = true;
+            }
+            return existing;
+        }
+        var acc = add_oauth_microsoft (email, display_name);
+        acc.auth_method = "goa";
+        acc.goa_id = goa_id;
+        return acc;
+    }
+
+    /** IMAP/SMTP of GOA: servers and password stay in GOA. */
+    public IdentityAccount add_goa_imap (string email, string display_name, string goa_id,
+                                         IdentityGoa.MailSettings settings) {
+        var existing = find_by_email (email);
+        if (existing != null && !existing.uses_goa ())
+            return existing;
+        var acc = existing;
+        if (acc == null) {
+            acc = add_imap (email, display_name, settings.imap_user,
+                settings.imap_host, settings.imap_port, !settings.imap_starttls,
+                settings.smtp_host, settings.smtp_port, !settings.smtp_starttls);
+            var reclaimed = take_orphan_id (email);
+            if (reclaimed != null)
+                acc.id = reclaimed;
+        }
+        acc.kind = "imap";
+        acc.auth_method = "goa";
+        acc.goa_id = goa_id;
+        acc.enabled = true;
+        return acc;
+    }
+
+    /** Gmail with an app password (IMAP LOGIN) — mail only. */
+    public IdentityAccount add_gmail_app_password (string email, string display_name) {
+        var existing = find_by_email (email);
+        IdentityAccount acc;
+        if (existing != null && (existing.kind ?? "").down () == "google") {
+            acc = existing;
+            acc.display_name = display_name;
+            acc.sender_name = display_name;
+        } else {
+            acc = add_oauth_google (email, display_name);
+        }
+        acc.auth_method = "password";
+        acc.goa_id = null;
+        acc.username = email;
+        acc.enabled = true;
+        return acc;
+    }
+
     public IdentityAccount add_oauth_microsoft (string email, string display_name) {
         var id = take_orphan_id (email) ?? Uuid.string_random ();
         var acc = new IdentityAccount () {
@@ -317,6 +488,23 @@ public class Mail.IdentityCatalog : Object {
         };
         this.accounts.add (acc);
         return acc;
+    }
+
+    /** What the account is used for in Letter (saved at once). */
+    public static void set_services (string account_id, bool mail, bool calendar, bool contacts) throws Error {
+        var catalog = load ();
+        for (uint i = 0; i < catalog.accounts.length; i++) {
+            var acc = catalog.accounts[i];
+            if (acc.id != account_id)
+                continue;
+            if (acc.use_mail == mail && acc.use_calendar == calendar && acc.use_contacts == contacts)
+                return;
+            acc.use_mail = mail;
+            acc.use_calendar = calendar;
+            acc.use_contacts = contacts;
+            catalog.save ();
+            return;
+        }
     }
 
     public bool remove_by_id (string id) {
@@ -552,13 +740,13 @@ public class Mail.IdentityCatalog : Object {
 
     public static uint64 local_library_bytes (string account_id) {
         var headers = Path.build_filename (
-            MailSession.header_list_cache_dir (),
+            MailCache.header_list_cache_dir (),
             Checksum.compute_for_string (ChecksumType.SHA256, account_id)
         );
         uint64 total = directory_size (engine_imap_dir (account_id))
             + directory_size (engine_graph_dir (account_id))
             + directory_size (headers);
-        var tree = MailSession.folder_tree_cache_file (account_id);
+        var tree = MailCache.folder_tree_cache_file (account_id);
         if (FileUtils.test (tree, FileTest.IS_REGULAR)) {
             try {
                 total += File.new_for_path (tree).query_info (
@@ -574,8 +762,8 @@ public class Mail.IdentityCatalog : Object {
     public static void wipe_local_library_files (string account_id) {
         delete_tree_quiet (engine_imap_dir (account_id));
         delete_tree_quiet (engine_graph_dir (account_id));
-        MailSession.delete_header_list_cache (account_id);
-        MailSession.delete_folder_tree_cache (account_id);
+        MailCache.delete_header_list_cache (account_id);
+        MailCache.delete_folder_tree_cache (account_id);
         /* Prefetch / misc under cache/letter/mail/<id> if present. */
         delete_tree_quiet (Path.build_filename (
             Environment.get_user_cache_dir (), "letter", "mail", account_id

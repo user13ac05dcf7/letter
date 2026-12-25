@@ -77,7 +77,7 @@ public partial class Mail.Window {
             /* Always group when conversation-view is on — including Archive.
              * Large lists run async with Idle yields so the UI stays responsive.
              * A list already showing this folder is updated in place. */
-            if (stored.length >= MailSession.HEADER_LIST_LARGE) {
+            if (stored.length >= MailCache.HEADER_LIST_LARGE) {
                 if (this.conversation_grouping
                     && this.conversation_grouping_folder == folder.full_name) {
                     this.conversation_grouping_dirty = true;
@@ -475,8 +475,8 @@ public partial class Mail.Window {
                 return;
             var water = header_high_water (account, folder);
             var hint = int.max (folder.total, 0);
-            if (water >= MailSession.HEADER_LIST_LARGE
-                || hint >= (int) MailSession.HEADER_LIST_LARGE) {
+            if (water >= MailCache.HEADER_LIST_LARGE
+                || hint >= (int) MailCache.HEADER_LIST_LARGE) {
                 Utils.sync_log (
                     "live folder-changed skip stub “%s” (+%u, water %u, hint %d)".printf (
                         folder.name,
@@ -558,51 +558,6 @@ public partial class Mail.Window {
             on_message_selection_changed ();
         if (keep_scroll)
             restore_list_scroll (scroll_y);
-    }
-
-    /* Mail cached before previews were stored in Camel's summary: store
-     * them once per folder, then show them in one pass over its list. */
-    private async void store_missing_previews (Account account, Cancellable cancellable) {
-        var folders = folders_from_tree (false);
-        for (uint i = 0; i < folders.length; i++) {
-            var folder = folders[i];
-            if (folder.is_virtual_view)
-                continue;
-            HashTable<string, string>? stored = null;
-            try {
-                stored = yield this.mail_session.store_missing_previews (account, folder, cancellable);
-            } catch (Error e) {
-                if (e is IOError.CANCELLED)
-                    return;
-                debug ("Could not store previews of %s: %s", folder.name, e.message);
-            }
-            if (cancellable.is_cancelled () || !is_current_account (account))
-                return;
-            if (stored != null && stored.size () > 0)
-                apply_stored_previews (account, folder, stored);
-        }
-    }
-
-    private void apply_stored_previews (Account account, Folder folder, HashTable<string, string> stored) {
-        var cached = this.message_cache.get (message_cache_key (account, folder));
-        if (cached == null)
-            return;
-        uint applied = 0;
-        for (uint i = 0; i < cached.length; i++) {
-            var message = cached[i];
-            if (message.uid == null || (message.preview != null && message.preview.length > 0))
-                continue;
-            var preview = stored.get (message.uid);
-            if (preview == null)
-                continue;
-            message.preview = preview;
-            applied++;
-        }
-        if (applied == 0)
-            return;
-        queue_header_list_cache_save (account, folder, cached);
-        for (uint i = 0; i < this.message_store.get_n_items (); i++)
-            (this.message_store.get_item (i) as Conversation)?.refresh ();
     }
 
     private void restore_list_scroll (double y) {

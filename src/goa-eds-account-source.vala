@@ -59,8 +59,10 @@ public class Mail.GoaEdsAccountSource : Object, AccountSource {
             try {
                 this._registry = yield new E.SourceRegistry (null);
             } catch (Error e) {
-                warning ("Could not connect to Evolution Data Server: %s", e.message);
-                this._error_message = e.message;
+                /* Expected outside GNOME: Letter's engine does not need it
+                 * (it only reads Letter 1.x mail settings and system
+                 * calendars and address books from it). Not an error. */
+                message ("Evolution Data Server not available (%s): calendars and address books of other apps are not read", e.message);
             }
 
             try {
@@ -224,6 +226,9 @@ public class Mail.GoaEdsAccountSource : Object, AccountSource {
             has_calendar = object.get_calendar () != null && !goa_account.calendar_disabled,
             has_contacts = object.get_contacts () != null && !goa_account.contacts_disabled,
             enabled = !goa_account.attention_needed,
+            goa_mail_off = goa_account.mail_disabled,
+            goa_calendar_off = goa_account.calendar_disabled,
+            goa_contacts_off = goa_account.contacts_disabled,
         };
 
         return account;

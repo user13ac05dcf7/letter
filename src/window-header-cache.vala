@@ -212,7 +212,7 @@ public partial class Mail.Window {
 
     /* Count headers already on disk without a full parse (line count − banner). */
     private static uint disk_header_list_count (Account account, Folder folder) {
-        var path = MailSession.header_list_cache_file (
+        var path = MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         );
@@ -375,7 +375,7 @@ public partial class Mail.Window {
 
     private static GenericArray<Message>? load_header_list_cache (Account account, Folder folder) {
         var account_uid = account.source_uid ?? account.uid;
-        var path = MailSession.header_list_cache_file (account_uid, folder.full_name);
+        var path = MailCache.header_list_cache_file (account_uid, folder.full_name);
         if (!FileUtils.test (path, FileTest.IS_REGULAR))
             return null;
 
@@ -428,7 +428,7 @@ public partial class Mail.Window {
         Folder folder,
         Cancellable cancellable
     ) {
-        var path = MailSession.header_list_cache_file (
+        var path = MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         );
@@ -452,7 +452,11 @@ public partial class Mail.Window {
         return parsed;
     }
 
-    private static void append_header_cache_lines (
+    /* Columns of a line in the header list cache. A smaller limit would leave
+     * the last ones glued to the thread references. */
+    private const int HEADER_CACHE_COLUMNS = 13;
+
+    internal static void append_header_cache_lines (
         GenericArray<Message> messages,
         Folder folder,
         string[] lines,
@@ -469,7 +473,7 @@ public partial class Mail.Window {
                 if (line.length == 0)
                     continue;
             }
-            var parts = line.split ("\t", 11);
+            var parts = line.split ("\t", HEADER_CACHE_COLUMNS);
             if (parts.length > 8 && parts[8].length > Utils.MESSAGE_PREVIEW_INPUT_MAX_BYTES)
                 parts[8] = parts[8].substring (0, Utils.MESSAGE_PREVIEW_INPUT_MAX_BYTES);
             var message = message_from_header_cache_parts (folder, parts, outgoing);
@@ -479,21 +483,21 @@ public partial class Mail.Window {
     }
 
     private static string graph_next_link_path (Account account, Folder folder) {
-        return MailSession.header_list_cache_file (
+        return MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         ) + ".graph-next";
     }
 
     private static string graph_delta_link_path (Account account, Folder folder) {
-        return MailSession.header_list_cache_file (
+        return MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         ) + ".graph-delta";
     }
 
     private static string graph_catalog_ceiling_path (Account account, Folder folder) {
-        return MailSession.header_list_cache_file (
+        return MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         ) + ".graph-ceiling";
@@ -575,7 +579,7 @@ public partial class Mail.Window {
     }
 
     private static string graph_floor_path (Account account, Folder folder) {
-        return MailSession.header_list_cache_file (
+        return MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         ) + ".graph-floor";
@@ -608,7 +612,7 @@ public partial class Mail.Window {
     }
 
     private static string graph_synced_total_path (Account account, Folder folder) {
-        return MailSession.header_list_cache_file (
+        return MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         ) + ".graph-synced";
@@ -742,7 +746,7 @@ public partial class Mail.Window {
 
     /* Keep uid/date/flags/… fields; drop an oversized preview so split stays cheap. */
     private static string trim_header_cache_line (string line) {
-        var parts = line.split ("\t", 11);
+        var parts = line.split ("\t", HEADER_CACHE_COLUMNS);
         if (parts.length < 9)
             return line.substring (0, int.min (line.length, HEADER_LIST_LINE_MAX_BYTES));
         if (parts[8].length > Utils.MESSAGE_PREVIEW_MAX_BYTES)
@@ -763,7 +767,7 @@ public partial class Mail.Window {
         GenericArray<Message> messages,
         bool accept_shrink = false
     ) {
-        var path = MailSession.header_list_cache_file (account_uid, folder_full_name);
+        var path = MailCache.header_list_cache_file (account_uid, folder_full_name);
         uint write_n = 0;
         for (uint i = 0; i < messages.length; i++) {
             if (messages[i].uid != null && messages[i].uid.length > 0)

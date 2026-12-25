@@ -22,14 +22,15 @@ public class Mail.GraphMailBackend : Object, MailBackend {
      * Matches Window.LARGE_HEADER_GAP. */
     private const int HEADER_SYNC_GAP = 500;
 
-    private bool _header_sync_busy;
+    private int header_sync_depth;
+    private HashTable<string, ListOutcome> list_outcomes;
     private bool _last_list_refresh_incomplete;
     private bool _last_list_refresh_failed;
     private bool _last_list_refresh_completed;
     private bool _last_list_refresh_authoritative;
 
     public bool header_sync_busy {
-        get { return this._header_sync_busy; }
+        get { return this.header_sync_depth > 0; }
     }
     public bool last_list_refresh_incomplete {
         get { return this._last_list_refresh_incomplete; }
@@ -50,6 +51,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
         public GenericArray<string> uids;
         public bool is_seen; /* false → flagged */
         public bool add;
+        public uint attempts;
     }
 
     private class TransferJob {
@@ -58,6 +60,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
         public Folder destination;
         public GenericArray<string> uids;
         public bool delete_original;
+        public uint attempts;
     }
 
     private const int64 BODY_RAM_TTL_US = 10 * 60 * TimeSpan.SECOND;
@@ -100,6 +103,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
         this.header_list_next = new HashTable<string, string> (str_hash, str_equal);
         this.header_list_accum = new HashTable<string, GenericArray<Message>> (str_hash, str_equal);
         this.prefetch_cursor = new HashTable<string, int> (str_hash, str_equal);
+        this.list_outcomes = new HashTable<string, ListOutcome> (str_hash, str_equal);
         this.flag_queue = new GenericArray<FlagJob> ();
         this.transfer_queue = new GenericArray<TransferJob> ();
         this.folders_pending_flags = new HashTable<string, uint8> (str_hash, str_equal);
@@ -172,7 +176,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
                 total = (int) info.total_item_count,
                 unread = (int) info.unread_item_count,
             };
-            MailSession.apply_folder_display_name (folder);
+            MailCache.apply_folder_display_name (folder);
 
             /* Letter owns the virtual :outbox; never show Graph’s server Outbox. */
             if (folder.kind == FolderKind.OUTBOX)
@@ -258,24 +262,24 @@ public class Mail.GraphMailBackend : Object, MailBackend {
         bool high = false,
         uint refresh_timeout_seconds = 0
     ) throws Error {
-        this._header_sync_busy = true;
         this._last_list_refresh_incomplete = false;
         this._last_list_refresh_failed = false;
         this._last_list_refresh_completed = false;
         this._last_list_refresh_authoritative = false;
 
         if (!refresh && previous != null && previous.length > 0) {
-            this._header_sync_busy = false;
             this._last_list_refresh_completed = true;
             this._last_list_refresh_authoritative = true;
+            note_list_outcome (account, folder, false, false);
             return previous;
         }
+        this.header_sync_depth++;
 
         GenericArray<Message>? result = null;
         Error? error = null;
         bool incomplete = false;
         bool delta_merged = false;
-        var until_done = refresh_timeout_seconds == MailSession.REFRESH_INFO_FORCE_UNTIL_DONE;
+        var until_done = refresh_timeout_seconds == MailCache.REFRESH_INFO_FORCE_UNTIL_DONE;
         SourceFunc callback = list_messages.callback;
         new Thread<void*> ("letter-graph-list", () => {
             try {
@@ -300,14 +304,16 @@ public class Mail.GraphMailBackend : Object, MailBackend {
         });
         yield;
 
-        this._header_sync_busy = false;
+        this.header_sync_depth--;
         if (error != null) {
             this._last_list_refresh_failed = true;
+            note_list_outcome (account, folder, false, true);
             throw error;
         }
         this._last_list_refresh_incomplete = incomplete;
         this._last_list_refresh_completed = !incomplete;
         this._last_list_refresh_authoritative = !incomplete;
+        note_list_outcome (account, folder, incomplete, false);
         var listed = result ?? new GenericArray<Message> ();
         /* Delta path already merged upserts/@removed into the full list.
          * Legacy tip merge would resurrect deleted UIDs from previous. */
@@ -321,6 +327,35 @@ public class Mail.GraphMailBackend : Object, MailBackend {
                 listed = merge_tip_into_previous (previous, listed);
         }
         return listed;
+    }
+
+    private void note_list_outcome (Account account, Folder folder, bool incomplete, bool failed) {
+        var outcome = new ListOutcome () {
+            incomplete = incomplete,
+            failed = failed,
+            completed = !failed && !incomplete,
+            authoritative = !failed && !incomplete,
+        };
+        this.list_outcomes.set (folder_key (account, folder), outcome);
+    }
+
+    public ListOutcome list_outcome (Account account, Folder folder) {
+        return this.list_outcomes.get (folder_key (account, folder))
+            ?? new ListOutcome () { failed = true };
+    }
+
+    public bool folder_has_pending_mutations (Account account, Folder folder) {
+        for (uint i = 0; i < this.flag_queue.length; i++) {
+            var job = this.flag_queue[i];
+            if (job_touches_folder (account, folder, job.account, job.folder))
+                return true;
+        }
+        for (uint i = 0; i < this.transfer_queue.length; i++) {
+            var job = this.transfer_queue[i];
+            if (job_touches_folder (account, folder, job.account, job.from, job.destination))
+                return true;
+        }
+        return false;
     }
 
     internal static GenericArray<Message> merge_tip_into_previous (
@@ -741,6 +776,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
             var h = headers[i];
             var from_raw = h.from ?? _("Unknown sender");
             var to_raw = h.to ?? "";
+            var cc_raw = h.cc ?? "";
             /* List UI uses display names only (Camel parity); keep raw in
              * to_header for Sent harvest / contact store. */
             var from = Utils.display_address (from_raw);
@@ -753,6 +789,8 @@ public class Mail.GraphMailBackend : Object, MailBackend {
                 from_header = from_raw,
                 to = to,
                 to_header = to_raw.length > 0 ? to_raw : null,
+                cc = Utils.display_address_list (cc_raw),
+                cc_header = cc_raw.length > 0 ? cc_raw : null,
                 date = date,
                 preview = Utils.sanitize_message_preview (h.preview),
                 seen = h.seen,
@@ -762,7 +800,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
                 folder_full_name = folder.full_name,
                 outgoing = outgoing_folder,
                 list_address = outgoing_folder && to.length > 0 ? to : from,
-                msgid_hash = MailSession.hash_message_id_raw (h.internet_message_id),
+                msgid_hash = MailCache.hash_message_id_raw (h.internet_message_id),
                 conversation_key = graph_conversation_key (h.conversation_id),
                 graph_fields = h.present,
             });
@@ -821,6 +859,11 @@ public class Mail.GraphMailBackend : Object, MailBackend {
                 if (graph_has (incoming, LetterGraph.HeaderField.TO)) {
                     prior.to = incoming.to;
                     prior.to_header = incoming.to_header;
+                    prior.recipient_addresses = null;
+                }
+                if (graph_has (incoming, LetterGraph.HeaderField.CC)) {
+                    prior.cc = incoming.cc;
+                    prior.cc_header = incoming.cc_header;
                     prior.recipient_addresses = null;
                 }
                 if (graph_has (incoming, LetterGraph.HeaderField.DATE))
@@ -888,7 +931,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
     }
 
     private static string graph_next_link_file (Account account, Folder folder) {
-        return MailSession.header_list_cache_file (
+        return MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         ) + ".graph-next";
@@ -932,7 +975,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
 
 
     private static string graph_delta_link_file (Account account, Folder folder) {
-        return MailSession.header_list_cache_file (
+        return MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         ) + ".graph-delta";
@@ -985,7 +1028,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
     }
 
     private static string graph_plain_marker_file (Account account, Folder folder) {
-        return MailSession.header_list_cache_file (
+        return MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         ) + ".graph-plain";
@@ -1013,7 +1056,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
     }
 
     private static string graph_address_marker_file (Account account, Folder folder) {
-        return MailSession.header_list_cache_file (
+        return MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         ) + ".graph-addresses";
@@ -1108,10 +1151,12 @@ public class Mail.GraphMailBackend : Object, MailBackend {
                 continue;
             if (need_to && to_raw.contains ("@")) {
                 message.to_header = to_raw;
+                message.recipient_addresses = null;
                 changed = true;
             }
             if (need_cc && cc_raw.contains ("@")) {
                 message.cc_header = cc_raw;
+                message.recipient_addresses = null;
                 changed = true;
             }
         }
@@ -1141,7 +1186,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
     }
 
     private static string graph_catalog_ceiling_file (Account account, Folder folder) {
-        return MailSession.header_list_cache_file (
+        return MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         ) + ".graph-ceiling";
@@ -1180,14 +1225,14 @@ public class Mail.GraphMailBackend : Object, MailBackend {
     }
 
     private static string graph_synced_total_file (Account account, Folder folder) {
-        return MailSession.header_list_cache_file (
+        return MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         ) + ".graph-synced";
     }
 
     private static string graph_floor_file (Account account, Folder folder) {
-        return MailSession.header_list_cache_file (
+        return MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         ) + ".graph-floor";
@@ -1454,15 +1499,6 @@ public class Mail.GraphMailBackend : Object, MailBackend {
             );
         }
         return added;
-    }
-
-    /* Headers of the Letter engines carry their previews already. */
-    public async HashTable<string, string>? store_missing_previews (
-        Account account,
-        Folder folder,
-        Cancellable? cancellable = null
-    ) throws Error {
-        return null;
     }
 
     public async int local_uid_count (
@@ -1981,7 +2017,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
                 cutoff = then.to_unix ();
         }
 
-        uint limit = MailSession.PREFETCH_NETWORK_CHUNK;
+        uint limit = MailCache.PREFETCH_NETWORK_CHUNK;
         var cursor_key = folder_key (account, folder);
         int start = this.prefetch_cursor.contains (cursor_key)
             ? this.prefetch_cursor.get (cursor_key)
@@ -2631,9 +2667,21 @@ public class Mail.GraphMailBackend : Object, MailBackend {
         ));
     }
 
+    /* A second flush waits for the one in progress instead of returning at
+     * once: callers flush before reading the server (R1) and must not read
+     * while a move is still on its way. */
+    private async void wait_for_running_flush () {
+        while (this.flush_running) {
+            Timeout.add (100, wait_for_running_flush.callback);
+            yield;
+        }
+    }
+
     private async void flush_pending_mutations_async () throws Error {
-        if (this.flush_running)
+        if (this.flush_running) {
+            yield wait_for_running_flush ();
             return;
+        }
         if (this.flag_queue.length == 0 && this.transfer_queue.length == 0)
             return;
         this.flush_running = true;
@@ -2653,8 +2701,10 @@ public class Mail.GraphMailBackend : Object, MailBackend {
         Account account,
         Folder folder
     ) throws Error {
-        if (this.flush_running)
+        if (this.flush_running) {
+            yield wait_for_running_flush ();
             return;
+        }
         if (this.flag_queue.length == 0 && this.transfer_queue.length == 0)
             return;
         this.flush_running = true;
@@ -2811,8 +2861,33 @@ public class Mail.GraphMailBackend : Object, MailBackend {
                     );
                     continue;
                 }
+                if (MutationErrors.server_answered (push_error))
+                    job.attempts++;
+                var permanent = MutationErrors.is_permanent (push_error);
+                var limit = permanent
+                    ? MutationErrors.PERMANENT_ATTEMPTS
+                    : MutationErrors.TRANSIENT_ATTEMPTS;
+                if (job.attempts >= limit && limit > 0) {
+                    /* Refused too often: drop it so it stops holding the
+                     * folder. The next align shows the server's flag. */
+                    clear_folder_pending_flags (job.account, job.folder);
+                    Utils.sync_log (
+                        "graph flag dropped after %u tries in “%s” (%u): %s".printf (
+                            job.attempts,
+                            job.folder.name,
+                            job.uids.length,
+                            push_error.message
+                        )
+                    );
+                    continue;
+                }
                 this.flag_queue.insert ((int) i, job);
-                warning ("GraphMailBackend flag push: %s", push_error.message);
+                warning ("GraphMailBackend flag push (try %u): %s", job.attempts, push_error.message);
+                if (permanent) {
+                    /* This job only — later jobs may still get through. */
+                    i++;
+                    continue;
+                }
                 break;
             }
             clear_folder_pending_flags (job.account, job.folder);
@@ -2893,13 +2968,38 @@ public class Mail.GraphMailBackend : Object, MailBackend {
             }
             if (retry.length > 0) {
                 job.uids = retry;
+                if (push_error != null && MutationErrors.server_answered (push_error))
+                    job.attempts++;
+                var permanent = push_error != null && MutationErrors.is_permanent (push_error);
+                var limit = permanent
+                    ? MutationErrors.PERMANENT_ATTEMPTS
+                    : MutationErrors.TRANSIENT_ATTEMPTS;
+                var reason = push_error != null ? push_error.message : _("Move failed");
+                if (job.attempts >= limit) {
+                    /* Refused too often: give the messages back to the source
+                     * folder (transfer_failed un-hides them) and stop holding
+                     * the folder's header sync. */
+                    Utils.sync_log ("graph %s dropped after %u tries “%s” → “%s” %u: %s".printf (
+                        delete_original ? "move" : "copy",
+                        job.attempts,
+                        job.from.name,
+                        job.destination.name,
+                        retry.length,
+                        reason
+                    ));
+                    transfer_failed (job.account, job.from, retry, reason);
+                    continue;
+                }
                 this.transfer_queue.insert ((int) i, job);
-                warning ("GraphMailBackend %s push: %s".printf (
+                warning ("GraphMailBackend %s push (try %u): %s".printf (
                     delete_original ? "move" : "copy",
-                    push_error != null ? push_error.message : "partial failure"
+                    job.attempts,
+                    reason
                 ));
-                transfer_failed (job.account, job.from, retry,
-                    push_error != null ? push_error.message : _("Move failed"));
+                if (permanent) {
+                    i++;
+                    continue;
+                }
                 break;
             }
             /* Keep source UIDs retired after a successful Graph move. Tip-merge
@@ -3282,6 +3382,125 @@ public class Mail.GraphMailBackend : Object, MailBackend {
         }
     }
 
+    /**
+     * Letter 1.x left this account's mail in Camel's Microsoft 365 cache: the
+     * whole MIME of each message, attachments included. Keep only the body,
+     * as this engine does (attachments come on demand), and send the read and
+     * flag changes Camel had not written yet. Blocking: call from a worker
+     * thread.
+     *
+     * @return messages converted
+     */
+    public uint import_camel_cache_sync (
+        Account account,
+        string camel_dir,
+        string camel_uid,
+        Cancellable? cancellable = null
+    ) throws Error {
+        return import_camel_cache_with (open_client (account), account, camel_dir, camel_uid, cancellable);
+    }
+
+    /** Before the account switches: no engine is running for it yet. */
+    public static uint import_camel_cache_for (
+        IdentityAccount identity,
+        string camel_uid,
+        Cancellable? cancellable = null
+    ) throws Error {
+        var client = new LetterGraph.Client (IdentityOAuth.ensure_microsoft_graph_access_sync (identity));
+        return import_camel_cache_with (client, identity.to_account (),
+            CamelMigration.cache_dir (camel_uid), camel_uid, cancellable);
+    }
+
+    private static uint import_camel_cache_with (
+        LetterGraph.Client client,
+        Account account,
+        string camel_dir,
+        string camel_uid,
+        Cancellable? cancellable
+    ) throws Error {
+        var db = CamelMigration.open_db (camel_dir, cancellable);
+        var folders = CamelMigration.m365_folders (camel_dir);
+        uint converted = 0;
+        Error? failure = null;
+        folders.foreach ((full_name, folder_id) => {
+            CamelMigration.progress_add_total ((int) CamelMigration.uids_with_flags (db, full_name).size ());
+        });
+        message ("Camel import: %d messages in %u Microsoft 365 folders",
+            AtomicInt.get (ref CamelMigration.progress_total), folders.size ());
+        folders.foreach ((full_name, folder_id) => {
+            if (failure != null || (cancellable != null && cancellable.is_cancelled ()))
+                return;
+            var folder = new Folder () { name = full_name, full_name = folder_id };
+            var dir = CamelMigration.m365_folder_dir (camel_dir, full_name);
+            var flags = CamelMigration.uids_with_flags (db, full_name);
+            flags.foreach ((uid, value) => {
+                CamelMigration.progress_step (full_name);
+                if (failure != null || (value & CamelMigration.FLAG_DELETED) != 0)
+                    return;
+                if ((value & CamelMigration.FLAG_FOLDER_FLAGGED) != 0) {
+                    try {
+                        client.set_message_read_sync (uid, (value & CamelMigration.FLAG_SEEN) != 0, cancellable);
+                        client.set_message_flagged_sync (uid, (value & CamelMigration.FLAG_FLAGGED) != 0, cancellable);
+                    } catch (Error e) {
+                        if (e is IOError.CANCELLED || e is ResolverError || e is IOError.NETWORK_UNREACHABLE)
+                            failure = e;
+                        else
+                            debug ("Camel import flags %s: %s", uid, e.message);
+                    }
+                }
+                var mime = CamelMigration.cached_file (dir, CamelMigration.m365_cache_key (uid));
+                var dest = body_file (account, folder, uid);
+                if (!FileUtils.test (mime, FileTest.IS_REGULAR) || dest.query_exists (null))
+                    return;
+                try {
+                    uint8[] raw;
+                    FileUtils.get_data (mime, out raw);
+                    var content = ImapMailBackend.content_from_rfc822 (uid, CamelMigration.slim_mime (raw));
+                    content.graph_parts_rev = 0;
+                    var parent = dest.get_parent ();
+                    if (parent != null && !parent.query_exists (null))
+                        parent.make_directory_with_parents (null);
+                    dest.replace_contents (
+                        content_to_cache_json (content).data,
+                        null,
+                        false,
+                        FileCreateFlags.PRIVATE,
+                        null,
+                        null
+                    );
+                    converted++;
+                } catch (Error e) {
+                    debug ("Camel import %s: %s", uid, e.message);
+                }
+            });
+            CamelMigration.move_body_index (camel_uid, account.source_uid ?? account.uid, full_name, folder_id);
+        });
+        if (failure != null)
+            throw failure;
+        var jobs = CamelMigration.pending_transfers (camel_uid);
+        for (uint i = 0; i < jobs.length; i++) {
+            var job = jobs[i];
+            var to = folders.get (job.destination);
+            if (to == null || !folders.contains (job.from))
+                continue;
+            uint sent = 0;
+            for (uint u = 0; u < job.uids.length; u++) {
+                try {
+                    if (job.delete_original)
+                        client.move_message_sync (job.uids[u], to, cancellable);
+                    else
+                        client.copy_message_sync (job.uids[u], to, cancellable);
+                    sent++;
+                } catch (Error e) {
+                    debug ("Camel import transfer %s: %s", job.uids[u], e.message);
+                }
+            }
+            message ("Camel import: sent %u of %u queued %s from “%s”", sent, job.uids.length,
+                job.delete_original ? "moves" : "copies", job.from);
+        }
+        return converted;
+    }
+
     private LetterGraph.Client open_client (Account account) throws Error {
         this.io_lock.lock ();
         try {
@@ -3364,7 +3583,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
                 merged.add (attachments[i]);
         }
         if (html != null && html.contains ("data:image/"))
-            html_out = MailSession.extract_inline_data_images (html, merged);
+            html_out = MailCache.extract_inline_data_images (html, merged);
         return merged.length > 0 ? merged : null;
     }
 
@@ -3592,10 +3811,10 @@ public class Mail.GraphMailBackend : Object, MailBackend {
             preview = preview.length > 0 ? preview : null,
             has_attachment = attachments != null && attachments.length > 0,
             important = high_priority,
-            msgid_hash = MailSession.hash_message_id_raw ("<%s@letter.local>".printf (uid)),
+            msgid_hash = MailCache.hash_message_id_raw ("<%s@letter.local>".printf (uid)),
             msgid_refs = {},
         };
-        MailSession.apply_reply_thread (sent, reply_of);
+        MailCache.apply_reply_thread (sent, reply_of);
         return sent;
     }
 
@@ -3658,7 +3877,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
             if (parent_id.length > 0 && refs.index_of (parent_id) < 0)
                 refs = refs.length > 0 ? "%s %s".printf (refs, parent_id) : parent_id;
             content.references = refs.length > 0 ? refs : null;
-            var ancestors = MailSession.thread_refs_for_reply (reply_of);
+            var ancestors = MailCache.thread_refs_for_reply (reply_of);
             if (ancestors.length > 0)
                 content.ancestor_refs = ancestors;
         }
@@ -3829,18 +4048,7 @@ public class Mail.GraphMailBackend : Object, MailBackend {
     }
 
     private static string replace_literal_graph (string input, string from, string to) {
-        if (from.length == 0 || !input.contains (from))
-            return input;
-        var sb = new StringBuilder ();
-        int start = 0;
-        int idx;
-        while ((idx = input.index_of (from, start)) >= 0) {
-            sb.append (input.substring (start, idx - start));
-            sb.append (to);
-            start = idx + from.length;
-        }
-        sb.append (input.substring (start));
-        return sb.str;
+        return Utils.replace_literal (input, from, to);
     }
 
     private static int64 parse_graph_datetime (string? iso) {

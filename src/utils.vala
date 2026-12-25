@@ -133,6 +133,21 @@ namespace Mail.Utils {
     }
 
     /** High-level sync milestones (default on). */
+    /**
+     * A sync error as the user reads it: a server that is busy for a moment
+     * (Microsoft and Google answer 429, 502, 503, 504 now and then) says so
+     * instead of showing its HTTP answer; other errors stay as they are.
+     */
+    public static string readable_sync_error (string message) {
+        try {
+            var busy = new Regex ("HTTP (429|502|503|504)\\b");
+            if (busy.match (message))
+                return _("The server is not answering right now. Letter tries again at the next sync.");
+        } catch (RegexError e) {
+        }
+        return message;
+    }
+
     public static void sync_log (string text) {
         var stamp = new DateTime.now_local ().format ("%H:%M:%S");
         message ("[letter-sync %s] %s", stamp, text);
@@ -438,18 +453,35 @@ namespace Mail.Utils {
         if (open_online_accounts_panel ())
             return;
 
-        string[] cmd;
-        if (account_id != null && account_id.length > 0)
-            cmd = { "gnome-control-center", "online-accounts", account_id };
-        else
-            cmd = { "gnome-control-center", "online-accounts" };
-        if (spawn_host_or_local (cmd))
-            return;
-
-        if (spawn_host_or_local ({ "gnome-online-accounts-gtk" }))
-            return;
-
-        warning ("Could not open GNOME Settings → Online Accounts");
+        /* One host shell picks the app that is really there: starting
+         * flatpak-spawn always succeeds, so trying one command after the
+         * other from here never reached the fallback. GNOME Settings only
+         * runs in a GNOME session; elsewhere the standalone app comes first. */
+        var settings = "command -v gnome-control-center >/dev/null 2>&1 && exec gnome-control-center online-accounts $1; ";
+        var standalone = "command -v gnome-online-accounts-gtk >/dev/null 2>&1 && exec gnome-online-accounts-gtk; ";
+        var script = (is_gnome_session () ? settings + standalone : standalone + settings) + "exit 127";
+        string[] argv = {};
+        if (running_in_flatpak ()) {
+            argv += "flatpak-spawn";
+            argv += "--host";
+        }
+        argv += "sh";
+        argv += "-c";
+        argv += script;
+        argv += "sh";
+        argv += account_id ?? "";
+        try {
+            Pid pid;
+            Process.spawn_async (null, argv, null,
+                SpawnFlags.SEARCH_PATH | SpawnFlags.DO_NOT_REAP_CHILD, null, out pid);
+            ChildWatch.add (pid, (p, status) => {
+                if (!Process.if_exited (status) || Process.exit_status (status) != 0)
+                    warning ("Online Accounts did not open (wait status %d)", status);
+                Process.close_pid (p);
+            });
+        } catch (Error e) {
+            warning ("Could not open Online Accounts: %s", e.message);
+        }
     }
 
     private static bool open_online_accounts_panel () {
@@ -1199,96 +1231,6 @@ namespace Mail.Utils {
             || FileUtils.test ("/.flatpak-info", FileTest.IS_REGULAR);
     }
 
-    public static bool has_microsoft365_calendar_backend () {
-        return eds_plugin_present (
-            "calendar-backends",
-            "libecalbackendmicrosoft365.so"
-        );
-    }
-
-    public static bool has_microsoft365_mail_backend () {
-        return eds_plugin_present (
-            "camel-providers",
-            "libcamelmicrosoft365.so"
-        );
-    }
-
-    /* evolution-ews 3.58+ maps Graph flagStatus → Camel user tag "follow-up"
-     * (I#314). Ubuntu 3.56 still ships a provider that never sets that tag, so
-     * Letter bookmarks stay empty on a fresh host install even when Outlook
-     * Flags exist. Flatpak bundles 3.58.3. Probe the camel provider binary for
-     * the tag string the fixed update path embeds. */
-    public static bool microsoft365_maps_outlook_followup () {
-        foreach (unowned string root in eds_library_roots ()) {
-            var path = Path.build_filename (
-                root,
-                "evolution-data-server",
-                "camel-providers",
-                "libcamelmicrosoft365.so"
-            );
-            if (!FileUtils.test (path, FileTest.IS_REGULAR))
-                continue;
-            if (file_contains_ascii (path, "follow-up"))
-                return true;
-        }
-        return false;
-    }
-
-    private static bool file_contains_ascii (string path, string needle) {
-        if (needle.length == 0)
-            return false;
-        uint8[] data;
-        try {
-            FileUtils.get_data (path, out data);
-        } catch (Error e) {
-            debug ("Could not read %s: %s", path, e.message);
-            return false;
-        }
-        var n = needle.data;
-        if (data.length < n.length)
-            return false;
-        var last = data.length - n.length;
-        for (int i = 0; i <= last; i++) {
-            bool match = true;
-            for (int j = 0; j < n.length; j++) {
-                if (data[i + j] != n[j]) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match)
-                return true;
-        }
-        return false;
-    }
-
-    /* Host EDS loads Graph backends when evolution-ews is installed. Inside
-     * Flatpak /usr is the runtime, so probe the host via flatpak-spawn. */
-    private static bool eds_plugin_present (string kind, string filename) {
-        foreach (unowned string root in eds_library_roots ()) {
-            var path = Path.build_filename (root, "evolution-data-server", kind, filename);
-            if (path_exists_here_or_on_host (path))
-                return true;
-        }
-        return false;
-    }
-
-    private static string[] eds_library_roots () {
-        return {
-            "/app/lib",
-            "/usr/lib",
-            "/usr/lib64",
-            "/usr/lib/x86_64-linux-gnu",
-            "/usr/lib/aarch64-linux-gnu",
-        };
-    }
-
-    private static bool path_exists_here_or_on_host (string path) {
-        if (FileUtils.test (path, FileTest.EXISTS))
-            return true;
-        return running_in_flatpak () && host_path_exists (path);
-    }
-
     private static bool host_path_exists (string path) {
         try {
             string[] argv = { "flatpak-spawn", "--host", "test", "-e", path };
@@ -1501,6 +1443,11 @@ namespace Mail.Utils {
     }
 
     /** True when the current session reports itself as GNOME (or GNOME Classic). */
+    public static bool is_cinnamon_session () {
+        var desktop = Environment.get_variable ("XDG_CURRENT_DESKTOP") ?? "";
+        return desktop.up ().contains ("CINNAMON");
+    }
+
     public static bool is_gnome_session () {
         string[] keys = {
             "XDG_CURRENT_DESKTOP",
@@ -1667,22 +1614,25 @@ namespace Mail.Utils {
      * assert_not_reached() on RegexError — including invalid UTF-8 in mail
      * previews/headers and awkward MIME cid/data-uri pairs. */
     public static string replace_literal (string text, string old, string replacement) {
-        if (text.length == 0 || old.length == 0 || old == replacement)
+        if (old.length == 0 || old == replacement)
             return text;
-
         int index = text.index_of (old);
         if (index < 0)
             return text;
-
-        var builder = new StringBuilder ();
+        /* Pointer slices: substring () measures the string from its start
+         * each time, which made big bodies quadratic (seconds per MB). */
+        var length = text.length;
+        var step = old.length;
+        var builder = new StringBuilder.sized (length);
+        char* base_ptr = (char*) text;
         int start = 0;
         while (index >= 0) {
-            builder.append (text.substring (start, index - start));
+            builder.append_len ((string) (base_ptr + start), index - start);
             builder.append (replacement);
-            start = index + old.length;
+            start = index + step;
             index = text.index_of (old, start);
         }
-        builder.append (text.substring (start));
+        builder.append_len ((string) (base_ptr + start), length - start);
         return builder.str;
     }
 
@@ -2782,30 +2732,6 @@ namespace Mail.Utils {
         return recipients_from_address (internet_address_from_header (raw));
     }
 
-    /* A one-paragraph preview of a message body for the message list: quoted
-     * lines left out, whitespace collapsed. Null when nothing is left. */
-    public static string? preview_from_text (string? text, int max_chars = 200) {
-        if (text == null || text.length == 0)
-            return null;
-        var builder = new StringBuilder ();
-        foreach (var raw in text.split ("\n")) {
-            var line = raw.strip ();
-            if (line.length == 0 || line.has_prefix (">"))
-                continue;
-            if (builder.len > 0)
-                builder.append_c (' ');
-            builder.append (line);
-            if (builder.str.char_count () >= max_chars)
-                break;
-        }
-        var preview = builder.str.replace ("\t", " ");
-        while (preview.contains ("  "))
-            preview = preview.replace ("  ", " ");
-        if (preview.char_count () > max_chars)
-            preview = preview.substring (0, preview.index_of_nth_char (max_chars));
-        return preview.length > 0 ? preview : null;
-    }
-
     /* Gives a message the addresses the People view needs, from its raw
      * From, To and Cc headers. Every backend has those, whatever else it
      * fills in; a row that has addresses already keeps them. */
@@ -3195,16 +3121,20 @@ namespace Mail.Utils {
             base_name = base_name.substring (0, base_name.length - 9);
         if (base_name.has_suffix ("-on-accent"))
             base_name = base_name.substring (0, base_name.length - 10);
-        if (!letter_chrome_enabled ())
-            return base_name + "-symbolic";
+        var stock_name = base_name + "-symbolic";
         var letter_name = "letter-" + base_name + "-symbolic";
         var display = Gdk.Display.get_default ();
-        if (display != null) {
-            var theme = Gtk.IconTheme.get_for_display (display);
-            if (theme.has_icon (letter_name))
+        var theme = display != null ? Gtk.IconTheme.get_for_display (display) : null;
+        if (!letter_chrome_enabled ()) {
+            /* System set, but Letter's own glyph where the theme has none
+             * (calendar-plus, the calendar view buttons…). */
+            if (theme != null && !theme.has_icon (stock_name) && theme.has_icon (letter_name))
                 return letter_name;
+            return stock_name;
         }
-        return base_name + "-symbolic";
+        if (theme != null && theme.has_icon (letter_name))
+            return letter_name;
+        return stock_name;
     }
 
     /** Small Letter app icon (from GResource) or GNOME foot (sidebar + Preferences). */
@@ -3259,12 +3189,10 @@ namespace Mail.Utils {
     public static bool is_sendable (Account account) {
         if (account.kind == AccountKind.LOCAL || !account.has_mail)
             return false;
-        /* GOA/EDS rows use source_uid; Letter Identity may only have uid. */
-        if (account.source_uid != null && account.source_uid.length > 0)
-            return true;
-        return Account.is_letter_engine_backend (account.backend_name)
-            && account.uid != null
-            && account.uid.length > 0;
+        if (!Account.is_letter_engine_backend (account.backend_name))
+            return false;
+        return (account.uid != null && account.uid.length > 0)
+            || (account.source_uid != null && account.source_uid.length > 0);
     }
 
     public static bool is_cancelled_error (Error error) {

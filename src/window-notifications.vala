@@ -23,16 +23,6 @@ public partial class Mail.Window {
         return null;
     }
 
-    private void on_preview_ready (Account account, Folder folder, string uid, string preview) {
-        var message = find_cached_message (account, folder, uid);
-        if (message == null || (message.preview != null && message.preview.length > 0))
-            return;
-
-        message.preview = preview;
-        queue_header_list_cache_save (account, folder, this.message_cache.get (message_cache_key (account, folder)));
-        conversation_for_message (message)?.refresh ();
-    }
-
     private Conversation? conversation_for_message (Message message) {
         for (uint i = 0; i < this.message_store.n_items; i++) {
             var conversation = this.message_store.get_item (i) as Conversation;
@@ -71,8 +61,8 @@ public partial class Mail.Window {
         return known;
     }
 
-    private bool user_is_looking_at (Folder folder) {
-        if (!is_current_folder (folder))
+    private bool user_is_looking_at (Account account, Folder folder) {
+        if (!is_current_account (account) || !is_current_folder (folder))
             return false;
         if (!this.get_mapped ())
             return false;
@@ -119,8 +109,8 @@ public partial class Mail.Window {
             return;
         if (this.mailbox_bootstrapping)
             return;
-        /* Pending archive/delete still on Graph — Camel still lists those UIDs. */
-        if (this.mail_session != null && this.mail_session.has_pending_local_flushes ())
+        /* A pending archive/delete here: the server still lists those UIDs. */
+        if (this.mail_session != null && this.mail_session.folder_has_pending_mutations (account, folder))
             return;
         if (folder.kind == FolderKind.SENT || folder.kind == FolderKind.DRAFTS
             || folder.kind == FolderKind.OUTBOX || folder.kind == FolderKind.JUNK
@@ -128,6 +118,10 @@ public partial class Mail.Window {
             || folder.kind == FolderKind.IMPORTANT)
             return;
         if (!folder.watch_new_mail && folder.kind != FolderKind.INBOX)
+            return;
+        /* Server rules that file mail into subfolders would otherwise flood
+         * the desktop: the user can ask for the main Inbox only. */
+        if (folder.kind != FolderKind.INBOX && this.settings.get_boolean ("notifications-inbox-only"))
             return;
 
         var fresh = new GenericArray<Message> ();
@@ -145,7 +139,7 @@ public partial class Mail.Window {
         if (fresh.length == 0)
             return;
 
-        if (user_is_looking_at (folder)) {
+        if (user_is_looking_at (account, folder)) {
             Utils.sync_log ("skip notify “%s”: looking at folder (%u new)".printf (
                 folder.name,
                 fresh.length

@@ -7,7 +7,6 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
     private Adw.SwitchRow aggregate_sound_row;
     private Adw.ComboRow interval_row;
     private Adw.ComboRow cache_days_row;
-    private Adw.SwitchRow rail_enabled_row;
     private Adw.ComboRow rail_color_row;
     private Adw.ActionRow rail_palette_row;
     private Adw.SwitchRow avatars_row;
@@ -39,7 +38,7 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
         if (Utils.is_gnome_session ()) {
             integration = new Adw.PreferencesGroup () {
                 title = _("GNOME integration"),
-                description = _("These counts are for GNOME Online Accounts with Evolution Data Server (Calendar and Contacts). If you only use Letter Identity, you can ignore this section."),
+                description = _("Calendars and address books of GNOME (Evolution Data Server), such as CalDAV, Nextcloud or local books. Letter’s own Google and Microsoft calendars and contacts are not counted here."),
             };
             add_prefs_row (integration, count_row (_("Mail accounts"), store.items.get_n_items ()));
             add_prefs_row (integration, count_row (_("Calendars"), store.calendar_count));
@@ -112,20 +111,6 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
             );
         });
         add_prefs_row (appearance, body_bg_row);
-
-        migrate_account_rail_settings (this.settings);
-
-        this.rail_enabled_row = new Adw.SwitchRow () {
-            title = _("Enable account rail"),
-            subtitle = _("Show or hide the sidebar for quick account switching."),
-            subtitle_lines = 2,
-            active = this.settings.get_boolean ("account-rail-enabled"),
-        };
-        this.rail_enabled_row.notify["active"].connect (() => {
-            this.settings.set_boolean ("account-rail-enabled", this.rail_enabled_row.active);
-            update_rail_prefs_visibility ();
-        });
-        add_prefs_row (appearance, this.rail_enabled_row);
 
         this.rail_color_row = new Adw.ComboRow () {
             title = _("Account rail colour"),
@@ -249,19 +234,34 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
         add_prefs_row (reading, conversation_row);
 
         var notifications = new Adw.PreferencesGroup () {
-            title = _("Notifications"),
+            title = _("Mail notifications"),
         };
         var notify_row = new Adw.SwitchRow () {
             title = _("Notifications"),
             subtitle = _("Desktop alerts for new mail."),
             active = this.settings.get_boolean ("notifications"),
         };
+        Adw.SwitchRow? inbox_only_row = null;
         notify_row.notify["active"].connect (() => {
             this.settings.set_boolean ("notifications", notify_row.active);
-            this.sound_row.sensitive = notify_row.active;
-            this.aggregate_sound_row.sensitive = notify_row.active;
+            if (inbox_only_row != null)
+                inbox_only_row.visible = notify_row.active;
+            this.sound_row.visible = notify_row.active;
+            this.aggregate_sound_row.visible = notify_row.active;
         });
         add_prefs_row (notifications, notify_row);
+
+        inbox_only_row = new Adw.SwitchRow () {
+            title = _("Notify only for the main Inbox"),
+            subtitle = _("Turn on to get notifications only from the main Inbox, leaving out any subfolders."),
+            subtitle_lines = 4,
+            active = this.settings.get_boolean ("notifications-inbox-only"),
+            visible = notify_row.active,
+        };
+        inbox_only_row.notify["active"].connect (() => {
+            this.settings.set_boolean ("notifications-inbox-only", inbox_only_row.active);
+        });
+        add_prefs_row (notifications, inbox_only_row);
 
         this.sound_row = new SoundRow (
             this.settings,
@@ -270,7 +270,7 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
             { _("Default"), _("Message"), _("Complete"), _("Bell") },
             _("Played with new-mail alerts.")
         ) {
-            sensitive = notify_row.active,
+            visible = notify_row.active,
         };
         add_prefs_row (notifications, this.sound_row);
 
@@ -279,7 +279,7 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
             subtitle = _("On: one sound for all new mail in a check cycle. Off: a sound for every new message."),
             subtitle_lines = 4,
             active = this.settings.get_boolean ("notification-sound-aggregate"),
-            sensitive = notify_row.active,
+            visible = notify_row.active,
         };
         this.aggregate_sound_row.notify["active"].connect (() => {
             this.settings.set_boolean ("notification-sound-aggregate", this.aggregate_sound_row.active);
@@ -371,7 +371,7 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
 
         var accounts = new Adw.PreferencesGroup () {
             title = _("Accounts"),
-            description = _("Add Letter Identity accounts here. On GNOME you can also opt in to Online Accounts — each row is marked Letter or GNOME. Drag accounts to set the order in the rail and Local library."),
+            description = _("Accounts sign in through Online Accounts; Letter’s own engine syncs them. Drag accounts to set the order in the rail and Local library."),
         };
         this.accounts_group = accounts;
 
@@ -396,48 +396,18 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
         });
         add_prefs_row (accounts, letter_row);
 
-        /* GOA opt-in on GNOME sessions, or wherever Online Accounts is on
-         * the session bus. Flatpak SKIP_GOA still wins. Disabling Mail inside
-         * GNOME Settings does not hide this switch. */
-        var goa_available = Environment.get_variable ("LETTER_SKIP_GOA") != "1"
-            && (Utils.is_gnome_session () || Utils.has_gnome_online_accounts ());
-        if (!goa_available) {
-            message (
-                "Preferences: GOA switch hidden (SKIP_GOA=%s gnome=%s goa_bus=%s)",
-                Environment.get_variable ("LETTER_SKIP_GOA") ?? "<unset>",
-                Utils.is_gnome_session ().to_string (),
-                Utils.has_gnome_online_accounts ().to_string ()
-            );
-        }
-        if (goa_available) {
-            var goa_on = this.settings.get_boolean ("use-goa-accounts");
-            var goa_switch = new Adw.SwitchRow () {
-                title = _("Use GNOME Online Accounts"),
-                subtitle = _("GNOME accounts share sign-in with Calendar and Contacts and use the Evolution mail stack. Letter Identity uses Letter’s own engine — more flexible sync and faster local search. Same address in both is shown once and uses Letter."),
-                active = goa_on,
-            };
+        /* Online Accounts keeps every sign-in; its window manages them. */
+        if (IdentityGoa.available ()) {
             var settings_row = new Adw.ActionRow () {
-                title = _("Open GNOME Online Accounts"),
-                subtitle = _("Manage system accounts in Settings"),
-                activatable = goa_on,
-                sensitive = goa_on,
+                title = _("Open Online Accounts"),
+                subtitle = _("Manage the accounts of this system"),
+                activatable = true,
             };
             settings_row.add_prefix (new Gtk.Image.from_icon_name (Utils.icon ("network-workgroup-symbolic")));
             settings_row.add_suffix (new Gtk.Image.from_icon_name (Utils.icon ("go-next-symbolic")) {
                 valign = Gtk.Align.CENTER,
             });
-            settings_row.activated.connect (() => {
-                if (settings_row.sensitive)
-                    Utils.open_online_accounts ();
-            });
-            goa_switch.notify["active"].connect (() => {
-                settings_row.sensitive = goa_switch.active;
-                settings_row.activatable = goa_switch.active;
-                if (goa_switch.active == this.store.goa_preference_enabled ())
-                    return;
-                apply_goa_preference.begin (goa_switch.active);
-            });
-            add_prefs_row (accounts, goa_switch);
+            settings_row.activated.connect (() => Utils.open_online_accounts ());
             add_prefs_row (accounts, settings_row);
         }
         fill_mail_accounts ();
@@ -693,18 +663,8 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
         return null;
     }
 
-    private static void migrate_account_rail_settings (Settings settings) {
-        if (settings.get_string ("account-rail") != "hide")
-            return;
-        settings.set_boolean ("account-rail-enabled", false);
-        settings.set_string ("account-rail", "default");
-    }
-
     private void update_rail_prefs_visibility () {
-        var enabled = this.rail_enabled_row.active;
-        this.rail_color_row.visible = enabled;
-        this.avatars_row.visible = enabled;
-        this.rail_palette_row.visible = enabled && this.rail_color_row.selected == 2;
+        this.rail_palette_row.visible = this.rail_color_row.selected == 2;
         if (this.rail_palette_row.visible)
             sync_rail_swatches ();
     }
@@ -1085,7 +1045,7 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
             if (account.is_letter_identity) {
                 var edit = new Gtk.Button.with_label (_("Edit")) {
                     valign = Gtk.Align.CENTER,
-                    tooltip_text = _("Change account label, sender name, or connection"),
+                    tooltip_text = _("Change what Letter uses the account for, its label, sender name, or connection"),
                 };
                 edit.add_css_class ("flat");
                 edit.clicked.connect (() => open_identity_edit (captured));
@@ -1093,7 +1053,7 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
 
                 var remove = new Gtk.Button.with_label (_("Remove")) {
                     valign = Gtk.Align.CENTER,
-                    tooltip_text = _("Remove this Letter Identity account"),
+                    tooltip_text = _("Remove this account from Letter"),
                 };
                 remove.add_css_class ("flat");
                 remove.clicked.connect (() => confirm_remove_identity.begin (captured));
@@ -1101,7 +1061,7 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
             } else {
                 var edit = new Gtk.Button.with_label (_("Edit")) {
                     valign = Gtk.Align.CENTER,
-                    tooltip_text = _("Open this account in GNOME Settings"),
+                    tooltip_text = _("Open this account in Online Accounts"),
                 };
                 edit.add_css_class ("flat");
                 edit.clicked.connect (() => {
@@ -1112,18 +1072,12 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
                 });
                 row.add_suffix (edit);
             }
-            row.add_suffix (firms);
+            if (account.has_mail)
+                row.add_suffix (firms);
             setup_account_row_dnd (row, handle, account);
             add_prefs_row (this.accounts_group, row);
             this.account_rows.add (row);
         }
-    }
-
-    private async void apply_goa_preference (bool enabled) {
-        yield this.store.set_use_goa_accounts (enabled);
-        var app = this.host?.get_application () as Application;
-        if (app != null)
-            app.on_goa_preference_changed ();
     }
 
     private void open_identity_edit (Account account) {
@@ -1157,9 +1111,12 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
             return;
 
         var size = format_size (IdentityCatalog.local_library_bytes (id));
+        var goa_id = account.goa_id;
         var dialog = new Adw.AlertDialog (
             _("Remove “%s”?").printf (account.display_name),
-            _("This cannot be undone. Letter deletes the account and its sign-in secrets (password or OAuth tokens). Mail on the server is not deleted.\n\nLocal library on disk: %s.").printf (size)
+            goa_id != null
+                ? _("Letter stops using this account. It stays in Online Accounts for the rest of the desktop; add it again from Add Account whenever you like. Mail on the server is not deleted.\n\nLocal library on disk: %s.").printf (size)
+                : _("This cannot be undone. Letter deletes the account and its sign-in secrets (password or OAuth tokens). Mail on the server is not deleted.\n\nLocal library on disk: %s.").printf (size)
         );
         dialog.add_response ("cancel", _("Cancel"));
         dialog.add_response ("keep", _("Remove, keep cache"));
@@ -1175,6 +1132,8 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
         var wipe = response == "wipe";
         try {
             IdentityCatalog.remove_account (id, wipe);
+            if (goa_id != null)
+                IdentityGoa.set_removed_from_letter (goa_id, true);
             this.store.reload_identity ();
 
             var app = this.host?.get_application () as Application;
@@ -1237,7 +1196,9 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
             var account = this.store.items.get_item (i) as Account;
             if (account == null || account.kind == AccountKind.LOCAL)
                 continue;
-            if (mail_only && !account.has_mail)
+            /* Letter accounts used only for calendars or contacts are listed
+             * too: their Edit turns mail back on. */
+            if (mail_only && !account.has_mail && !account.is_letter_identity)
                 continue;
             if (!mail_only && account.source_uid == null)
                 continue;
@@ -1261,7 +1222,11 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
             /* Compact chip under the cursor — full-row WidgetPaintable was
              * centered on the pointer and spilled out of the dialog. */
             var preview = build_account_drag_preview (account);
+#if HAVE_GTK_DRAG_ICON_NEW
             var drag_icon = new Gtk.DragIcon.get_for_drag (gdk_drag);
+#else
+            var drag_icon = (Gtk.DragIcon) Gtk.DragIcon.get_for_drag (gdk_drag);
+#endif
             drag_icon.child = preview;
         });
         drag.drag_end.connect ((gdk_drag, delete_data) => {
@@ -1360,8 +1325,56 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
         return true;
     }
 
+    private Adw.ActionRow? leftover_row;
+
+    /* Mail Letter 1.x downloaded for accounts its engine no longer reads
+     * (Exchange): offered for deletion, never deleted behind the user. */
+    private void fill_leftover_row () {
+        if (this.leftover_row != null) {
+            this.cache_group.remove (this.leftover_row);
+            this.leftover_row = null;
+        }
+        var sources = CamelMigration.leftover_sources (this.store);
+        if (sources.length == 0)
+            return;
+        var bytes = CamelMigration.leftover_bytes (sources);
+        var row = new Adw.ActionRow () {
+            title = _("Mail left by Letter 1.x"),
+            subtitle = _("%s · from accounts Letter no longer reads, such as Exchange").printf (format_size (bytes)),
+        };
+        var button = new Gtk.Button.with_label (_("Delete")) {
+            valign = Gtk.Align.CENTER,
+            tooltip_text = _("Delete this old copy from the disk"),
+        };
+        button.add_css_class ("flat");
+        button.clicked.connect (() => confirm_delete_leftovers.begin (sources, bytes));
+        row.add_suffix (button);
+        add_prefs_row (this.cache_group, row);
+        this.leftover_row = row;
+    }
+
+    private async void confirm_delete_leftovers (GenericArray<string> sources, uint64 bytes) {
+        var dialog = new Adw.AlertDialog (
+            _("Delete Mail Left by Letter 1.x?"),
+            _("Letter 1.x downloaded this mail (%s) for accounts Letter no longer reads, such as Exchange. Messages on the server are not touched.").printf (format_size (bytes))
+        );
+        dialog.add_response ("cancel", _("Cancel"));
+        dialog.add_response ("delete", _("Delete"));
+        dialog.set_response_appearance ("delete", Adw.ResponseAppearance.DESTRUCTIVE);
+        dialog.default_response = "cancel";
+        dialog.close_response = "cancel";
+        if ((yield dialog.choose (this, null)) != "delete")
+            return;
+        CamelMigration.delete_leftovers (sources);
+        fill_leftover_row ();
+        add_toast (new Adw.Toast (_("Mail left by Letter 1.x deleted")) {
+            timeout = 4,
+        });
+    }
+
     private void fill_cache_accounts () {
         refresh_total_row ();
+        fill_leftover_row ();
         for (uint i = 0; i < this.cache_account_rows.length; i++)
             this.cache_group.remove (this.cache_account_rows[i]);
         this.cache_account_rows = new GenericArray<Adw.ActionRow> ();
@@ -1392,15 +1405,15 @@ public class Mail.PreferencesDialog : Adw.PreferencesDialog {
     }
 
     private void refresh_total_row () {
-        this.total_row.subtitle = format_size (MailSession.total_storage_bytes (this.store));
+        this.total_row.subtitle = format_size (MailCache.total_storage_bytes (this.store));
     }
 
     private static string cache_subtitle (Account account) {
-        return "%s · %s".printf (format_size (MailSession.account_storage_bytes (account)), account.kind.label ());
+        return "%s · %s".printf (format_size (MailCache.account_storage_bytes (account)), account.kind.label ());
     }
 
     private async void confirm_reset (Account account, Adw.ActionRow row) {
-        var size = format_size (MailSession.account_storage_bytes (account));
+        var size = format_size (MailCache.account_storage_bytes (account));
         var dialog = new Adw.AlertDialog (
             _("Reset “%s”?").printf (account.display_name),
             _("This deletes Letter’s local library for this account (%s). Messages stay on the server. The next sync rebuilds headers and recent bodies from scratch. Use this if the account is damaged or stuck.").printf (size)

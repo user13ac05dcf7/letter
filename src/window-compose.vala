@@ -1,6 +1,52 @@
 /* Mail.Window — sent and draft handling, compose, reply and forward. */
 
 public partial class Mail.Window {
+    private static bool compose_recovery_done;
+
+    /* Reopen messages whose window never closed (crash, power cut). */
+    private void restore_unsaved_compose () {
+        if (compose_recovery_done)
+            return;
+        compose_recovery_done = true;
+        var app = get_application () as Application;
+        if (app == null || this.mail_session == null)
+            return;
+        var copies = ComposeRecovery.leftovers ();
+        for (uint i = 0; i < copies.length; i++) {
+            var copy = copies[i];
+            Account? account = null;
+            for (uint n = 0; n < app.accounts.items.get_n_items (); n++) {
+                var a = app.accounts.items.get_item (n) as Account;
+                if (a != null && (a.source_uid ?? a.uid) == copy.account_uid) {
+                    account = a;
+                    break;
+                }
+            }
+            account = account ?? this.selected_account;
+            Utils.sync_log ("compose recovery — reopening an unsaved message");
+            var compose = new ComposeWindow (
+                app,
+                this.mail_session,
+                app.accounts,
+                account,
+                copy.to,
+                copy.cc,
+                copy.subject,
+                copy.content (),
+                copy.is_forward,
+                copy.bcc,
+                true
+            );
+            compose.adopt_compose_id (copy.id);
+            var thread = copy.thread_parent ();
+            if (thread != null)
+                compose.set_thread_parent (thread);
+            if (copy.attachments.length > 0)
+                compose.attach_pending_files (copy.attachments);
+            compose.present ();
+            compose.mark_recovered ();
+        }
+    }
     private void on_message_sent (Account account, Message? sent) {
         if (sent == null || !is_current_account (account))
             return;
@@ -84,9 +130,9 @@ public partial class Mail.Window {
             && shown.conversation_key != null && shown.conversation_key.length > 0)
             parent.conversation_key = shown.conversation_key;
 
-        var merged = MailSession.union_msgid_refs (shown.msgid_refs, parent.msgid_refs);
+        var merged = MailCache.union_msgid_refs (shown.msgid_refs, parent.msgid_refs);
         if (parent.msgid_hash != 0)
-            merged = MailSession.union_msgid_refs (merged, new uint64[] { parent.msgid_hash });
+            merged = MailCache.union_msgid_refs (merged, new uint64[] { parent.msgid_hash });
         if (merged.length > 0)
             shown.msgid_refs = merged;
     }
@@ -163,16 +209,16 @@ public partial class Mail.Window {
      * so the next reply or forward stays in the conversation. */
     private static void stamp_reply_ancestors (Message message, MessageContent content) {
         hydrate_content_thread_fields (message, content);
-        var chain = MailSession.union_msgid_refs (content.ancestor_refs, message.msgid_refs);
+        var chain = MailCache.union_msgid_refs (content.ancestor_refs, message.msgid_refs);
         if (message.msgid_hash != 0)
-            chain = MailSession.union_msgid_refs (chain, new uint64[] { message.msgid_hash });
-        chain = MailSession.union_msgid_refs (
+            chain = MailCache.union_msgid_refs (chain, new uint64[] { message.msgid_hash });
+        chain = MailCache.union_msgid_refs (
             chain,
-            MailSession.msgid_refs_from_raw_headers (content.in_reply_to, content.references)
+            MailCache.msgid_refs_from_raw_headers (content.in_reply_to, content.references)
         );
-        chain = MailSession.union_msgid_refs (
+        chain = MailCache.union_msgid_refs (
             chain,
-            new uint64[] { MailSession.hash_message_id_raw (content.message_id) }
+            new uint64[] { MailCache.hash_message_id_raw (content.message_id) }
         );
         if (chain.length > 0)
             content.ancestor_refs = chain;
@@ -350,7 +396,7 @@ public partial class Mail.Window {
 
     private void on_compose () {
         if (this.mail_session == null) {
-            this.toast_overlay.add_toast (new Adw.Toast (_("Evolution Data Server is unavailable.")) {
+            this.toast_overlay.add_toast (new Adw.Toast (_("No account is configured to send mail.")) {
                 timeout = 4,
             });
             return;
@@ -373,7 +419,7 @@ public partial class Mail.Window {
 
     private void on_compose_to (Recipient recipient) {
         if (this.mail_session == null) {
-            this.toast_overlay.add_toast (new Adw.Toast (_("Evolution Data Server is unavailable.")) {
+            this.toast_overlay.add_toast (new Adw.Toast (_("No account is configured to send mail.")) {
                 timeout = 4,
             });
             return;
@@ -402,7 +448,7 @@ public partial class Mail.Window {
 
     private void on_forward_image (Attachment attachment) {
         if (this.mail_session == null) {
-            this.toast_overlay.add_toast (new Adw.Toast (_("Evolution Data Server is unavailable.")) {
+            this.toast_overlay.add_toast (new Adw.Toast (_("No account is configured to send mail.")) {
                 timeout = 4,
             });
             return;

@@ -6,7 +6,9 @@ public errordomain LetterGraph.ApiError {
     HTTP,
     JSON,
     /** Delta token expired / invalid — caller must clear cursor and re-seed. */
-    DELTA_GONE
+    DELTA_GONE,
+    /** 429, 502, 503, 504: the server is busy for a moment (retried). */
+    BUSY
 }
 
 public class LetterGraph.ContactFolder : Object {
@@ -115,6 +117,7 @@ public enum LetterGraph.HeaderField {
     PREVIEW = 1 << 7,
     MSGID = 1 << 8,
     CONVERSATION = 1 << 9,
+    CC = 1 << 10,
     /** Set on every object parsed from Graph. Unset means “full snapshot”. */
     PARSED = 1 << 15
 }
@@ -124,6 +127,7 @@ public class LetterGraph.MessageHeader : Object {
     public string? subject { get; set; }
     public string? from { get; set; }
     public string? to { get; set; }
+    public string? cc { get; set; }
     public string? received { get; set; }
     public bool seen { get; set; }
     public bool flagged { get; set; }
@@ -1561,6 +1565,39 @@ public class LetterGraph.Client : Object {
         request_json_sync ("DELETE", url, null, cancellable);
     }
 
+    /** A contact's picture (Contacts.ReadWrite): the image as it is. */
+    public void set_contact_photo_sync (
+        string contact_id,
+        Bytes image,
+        string mime,
+        Cancellable? cancellable = null
+    ) throws GLib.Error {
+        var url = "https://graph.microsoft.com/v1.0/me/contacts/%s/photo/$value".printf (
+            Uri.escape_string (contact_id, null, false));
+        var msg = new Soup.Message ("PUT", url);
+        msg.request_headers.append ("Authorization", "Bearer " + this.access_token);
+        msg.set_request_body_from_bytes (mime, image);
+        Bytes? bytes = null;
+        Error? err = null;
+        var loop = new MainLoop ();
+        this.session.send_and_read_async.begin (msg, Priority.DEFAULT, cancellable, (obj, res) => {
+            try {
+                bytes = this.session.send_and_read_async.end (res);
+            } catch (Error e) {
+                err = e;
+            }
+            loop.quit ();
+        });
+        loop.run ();
+        if (err != null)
+            throw new ApiError.HTTP ("Graph photo PUT failed: %s".printf (err.message));
+        if (msg.status_code < 200 || msg.status_code >= 300) {
+            var detail = bytes != null ? bytes_to_utf8 (bytes.get_data ()) : "";
+            throw new ApiError.HTTP ("Graph photo PUT HTTP %u: %s".printf (msg.status_code,
+                detail.length > 300 ? detail.substring (0, 300) : detail));
+        }
+    }
+
     /**
      * Contact pictures, twenty per $batch call. The table holds an answer
      * for each contact Outlook settled: the picture bytes, or empty bytes
@@ -1918,7 +1955,7 @@ public class LetterGraph.Client : Object {
         var list = new GenericArray<MessageHeader> ();
         string? url = resume_url;
         if (url == null || url.length == 0) {
-            url = "https://graph.microsoft.com/v1.0/me/mailFolders/%s/messages?$top=%u&$orderby=receivedDateTime%%20desc&$select=id,subject,from,toRecipients,receivedDateTime,isRead,flag,hasAttachments,internetMessageId,conversationId,bodyPreview"
+            url = "https://graph.microsoft.com/v1.0/me/mailFolders/%s/messages?$top=%u&$orderby=receivedDateTime%%20desc&$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments,internetMessageId,conversationId,bodyPreview"
                 .printf (Uri.escape_string (folder_id, null, false), top);
         }
         uint pages = 0;
@@ -2018,7 +2055,7 @@ public class LetterGraph.Client : Object {
              * mailbox is never enumerated. Letter sorts the list itself. */
             url = ("https://graph.microsoft.com/v1.0/me/mailFolders/%s/messages/delta"
                 + "?$top=%u"
-                + "&$select=id,subject,from,toRecipients,receivedDateTime,isRead,flag,"
+                + "&$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,"
                 + "hasAttachments,internetMessageId,conversationId,bodyPreview").printf (
                 Uri.escape_string (folder_id, null, false),
                 top
@@ -2089,6 +2126,8 @@ public class LetterGraph.Client : Object {
             present |= HeaderField.FROM;
         if (json_member_present (o, "toRecipients"))
             present |= HeaderField.TO;
+        if (json_member_present (o, "ccRecipients"))
+            present |= HeaderField.CC;
         if (json_member_present (o, "receivedDateTime"))
             present |= HeaderField.DATE;
         if (json_member_present (o, "isRead"))
@@ -2108,6 +2147,7 @@ public class LetterGraph.Client : Object {
             subject = string_member_or_null (o, "subject"),
             from = format_recipient (o, "from"),
             to = format_recipients_array (o, "toRecipients"),
+            cc = format_recipients_array (o, "ccRecipients"),
             received = string_member_or_null (o, "receivedDateTime"),
             seen = o.has_member ("isRead") && o.get_boolean_member ("isRead"),
             flagged = flagged,
@@ -3077,6 +3117,35 @@ public class LetterGraph.Client : Object {
         Cancellable? cancellable,
         string? prefer = null
     ) throws GLib.Error {
+        /* Graph answers 502/503/504 (and 429) now and then for a moment: a
+         * GET is safe to ask again, twice, before the caller sees it. */
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return get_json_once (url, eventual, cancellable, prefer);
+            } catch (ApiError.BUSY e) {
+                if (attempt >= 2)
+                    throw new ApiError.HTTP (e.message);
+                var wait_ms = int.min (this.retry_after_ms, 5000);
+                if (wait_ms <= 0)
+                    wait_ms = 1000 * (attempt + 1);
+                for (int slept = 0; slept < wait_ms; slept += 100) {
+                    if (cancellable != null && cancellable.is_cancelled ())
+                        throw new IOError.CANCELLED ("cancelled");
+                    Thread.usleep (100 * 1000);
+                }
+            }
+        }
+    }
+
+    /* Retry-After of the last BUSY answer on this client, in ms (0: none). */
+    private int retry_after_ms;
+
+    private Json.Object get_json_once (
+        string url,
+        bool eventual,
+        Cancellable? cancellable,
+        string? prefer
+    ) throws GLib.Error {
         var msg = new Soup.Message ("GET", url);
         msg.request_headers.append ("Authorization", "Bearer " + this.access_token);
         msg.request_headers.append ("Accept", "application/json");
@@ -3108,6 +3177,17 @@ public class LetterGraph.Client : Object {
         if (msg.status_code == 410) {
             throw new ApiError.DELTA_GONE (
                 "Graph HTTP 410: delta token gone — %s".printf (bytes_to_utf8 (data))
+            );
+        }
+        if (msg.status_code == 429 || msg.status_code == 502
+            || msg.status_code == 503 || msg.status_code == 504) {
+            this.retry_after_ms = 0;
+            var after = msg.response_headers.get_one ("Retry-After");
+            int seconds = 0;
+            if (after != null && int.try_parse (after.strip (), out seconds) && seconds > 0)
+                this.retry_after_ms = seconds * 1000;
+            throw new ApiError.BUSY (
+                "Graph HTTP %u: %s".printf (msg.status_code, bytes_to_utf8 (data))
             );
         }
         if (msg.status_code < 200 || msg.status_code >= 300) {

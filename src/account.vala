@@ -35,7 +35,7 @@ public enum Mail.AccountKind {
                 return Utils.icon ("drive-harddisk-symbolic");
             case IMAP:
                 /* Prefer a theme icon that exists without GOA installed (KDE /
-                 * LETTER_SKIP_GOA). goa-account is often missing there. */
+                 * no Online Accounts). goa-account is often missing there. */
                 return Utils.icon ("mail-unread-symbolic");
             default:
                 return Utils.icon ("mail-unread-symbolic");
@@ -67,6 +67,13 @@ public enum Mail.AccountKind {
     }
 }
 
+/* What a Letter account can be used for. */
+public enum Mail.AccountService {
+    MAIL,
+    CALENDAR,
+    CONTACTS,
+}
+
 public class Mail.Account : Object {
     public string uid { get; set; }
     public string display_name { get; set; }
@@ -80,6 +87,29 @@ public class Mail.Account : Object {
     public string? source_uid { get; set; }
     public string? provider_icon { get; set; }
     public bool enabled { get; set; default = true; }
+    /* Letter Identity accounts: what the user chose to use in Letter
+     * (mail also off when the account is disabled)… */
+    public bool use_mail { get; set; default = true; }
+    public bool use_calendar { get; set; default = true; }
+    public bool use_contacts { get; set; default = true; }
+    /* …what Letter's engine can sync for the provider… */
+    public bool can_calendar { get; set; }
+    public bool can_contacts { get; set; }
+    /* …and what is turned off in Online Accounts. The has_* flags are what
+     * all three allow (AccountStore). */
+    public bool goa_mail_off { get; set; }
+    public bool goa_calendar_off { get; set; }
+    public bool goa_contacts_off { get; set; }
+
+    /* What Letter can offer for this account: mail always, calendars and
+     * contacts where the engine syncs them and Online Accounts allows. */
+    public bool offers_calendar {
+        get { return this.can_calendar && !this.goa_calendar_off; }
+    }
+
+    public bool offers_contacts {
+        get { return this.can_contacts && !this.goa_contacts_off; }
+    }
 
     /* Stable id for settings (signatures, rail order). Prefer GOA, then EDS. */
     public string stable_id {
@@ -184,12 +214,10 @@ public class Mail.Account : Object {
      */
     public string provenance_label {
         owned get {
-            if (this.is_letter_identity && this.has_goa)
-                return _("Letter + GNOME");
+            if (this.has_goa)
+                return _("Online Accounts");
             if (this.is_letter_identity)
                 return _("Letter");
-            if (this.has_goa)
-                return _("GNOME");
             return this.kind.label ();
         }
     }
@@ -197,11 +225,11 @@ public class Mail.Account : Object {
     public string provenance_tooltip {
         owned get {
             if (this.is_letter_identity && this.has_goa)
-                return _("Letter Identity (same address also in GNOME Online Accounts). Mail uses Letter’s own sync engine.");
+                return _("Signed in through Online Accounts. Letter’s own engine syncs it.");
             if (this.is_letter_identity)
-                return _("Letter Identity — mail uses Letter’s own sync engine (flexible sync, faster local search).");
+                return _("Signed in with Letter. Letter’s own engine syncs it.");
             if (this.has_goa)
-                return _("GNOME Online Accounts — mail, calendars, and contacts use the GNOME/Evolution stack.");
+                return _("GNOME Online Accounts — calendars and contacts through GNOME; mail needs Letter’s engine.");
             return this.kind.label ();
         }
     }
@@ -664,9 +692,9 @@ public class Mail.Message : Object {
     /* Raw From header where a backend has one. */
     public string? from_header { get; set; }
     /* Lowercase addresses for the People view: the sender, and the To and
-     * Cc recipients separated by commas. Camel and the header cache fill
-     * them; for other rows Utils.fill_people_addresses reads them from the
-     * raw headers. */
+     * Cc recipients separated by commas. The header cache fills them; for
+     * other rows Utils.fill_people_addresses reads them from the raw
+     * headers. */
     public string? from_address { get; set; }
     public string? recipient_addresses { get; set; }
     public string list_address { get; set; }

@@ -13,6 +13,9 @@ public class LetterSmtp.Client : Object {
     private DataInputStream? input;
     private DataOutputStream? output;
 
+    /* Any certificate: only when the user said so in Online Accounts. */
+    public bool accept_invalid { get; set; default = false; }
+
     public void connect_host (
         string host,
         uint16 port,
@@ -34,6 +37,12 @@ public class LetterSmtp.Client : Object {
             tls = true,
             tls_validation_flags = TlsCertificateFlags.VALIDATE_ALL,
         };
+        if (this.accept_invalid) {
+            client.event.connect ((event, connectable, stream) => {
+                if (event == SocketClientEvent.TLS_HANDSHAKING && stream is TlsClientConnection)
+                    ((TlsClientConnection) stream).accept_certificate.connect (() => true);
+            });
+        }
         var conn = client.connect_to_host (host, port, cancellable);
         bind_stream (conn);
         expect (220, cancellable);
@@ -58,6 +67,8 @@ public class LetterSmtp.Client : Object {
         var identity = new NetworkAddress (host, port);
         var tls = TlsClientConnection.@new (conn, identity);
         tls.set_validation_flags (TlsCertificateFlags.VALIDATE_ALL);
+        if (this.accept_invalid)
+            tls.accept_certificate.connect (() => true);
         tls.handshake (cancellable);
         bind_stream (tls);
     }
@@ -276,7 +287,7 @@ public class LetterSmtp.MimeBuilder : Object {
         var inlines = new GenericArray<Mail.Attachment> ();
         var use_html = html;
         if (html != null && html.contains ("data:image/"))
-            use_html = Mail.MailSession.extract_inline_data_images (html, inlines);
+            use_html = Mail.MailCache.extract_inline_data_images (html, inlines);
 
         var has_html = use_html != null && use_html.strip ().length > 0;
         var has_files = attachments != null && attachments.length > 0;
@@ -359,6 +370,39 @@ public class LetterSmtp.MimeBuilder : Object {
      * is often a single line, so long parts go out quoted-printable (soft
      * breaks the reader never sees); everything else stays 8bit as before. */
     private const int MAX_LINE_OCTETS = 998;
+
+    /* An iTIP answer (RFC 6047): a short text for people, and the
+     * text/calendar part calendars act on. */
+    public static string build_imip_reply (
+        string from_name,
+        string from_addr,
+        string organizer,
+        string subject,
+        string plain,
+        string ics
+    ) {
+        var sb = new StringBuilder ();
+        var to = new GenericArray<string> ();
+        to.add (organizer);
+        sb.append ("From: %s\r\n".printf (format_mailbox (from_name, from_addr)));
+        sb.append ("To: %s\r\n".printf (join_addrs (to)));
+        sb.append ("Subject: %s\r\n".printf (encode_header (subject)));
+        sb.append ("Date: %s\r\n".printf (new DateTime.now_local ().format ("%a, %d %b %Y %H:%M:%S %z")));
+        sb.append ("Message-ID: <%s@%s>\r\n".printf (Uuid.string_random (), domain_of (from_addr) ?? "localhost"));
+        sb.append ("MIME-Version: 1.0\r\n");
+        var boundary = "letter-alt-%s".printf (Uuid.string_random ());
+        sb.append ("Content-Type: multipart/alternative; boundary=\"%s\"\r\n\r\n".printf (boundary));
+        sb.append ("--%s\r\n".printf (boundary));
+        append_text_part (sb, "text/plain", plain);
+        sb.append ("\r\n--%s\r\n".printf (boundary));
+        sb.append ("Content-Type: text/calendar; charset=UTF-8; method=REPLY\r\n");
+        sb.append ("Content-Transfer-Encoding: base64\r\n\r\n");
+        var encoded = Base64.encode (ics.data);
+        for (int i = 0; i < encoded.length; i += 76)
+            sb.append ("%s\r\n".printf (encoded.substring (i, int.min (76, encoded.length - i))));
+        sb.append ("--%s--\r\n".printf (boundary));
+        return sb.str;
+    }
 
     private static void append_text_part (StringBuilder sb, string mime_type, string text) {
         sb.append ("Content-Type: %s; charset=UTF-8\r\n".printf (mime_type));

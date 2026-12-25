@@ -106,11 +106,13 @@ void test_header_fields () {
         "From: \"Mario Rossi\" <mario@example.com>\r\n"
         + "Subject: =?UTF-8?Q?Riunione_di_luned=C3=AC?=\r\n"
         + " seconda riga\r\n"
+        + "Cc: Carla <carla@example.com>\r\n"
         + "Message-ID: <abc@example.com>\r\n"
         + "Content-Type: multipart/mixed;\r\n"
         + "\tboundary=\"b1\"\r\n");
     assert (h.from == "\"Mario Rossi\" <mario@example.com>");
     assert (h.subject == "=?UTF-8?Q?Riunione_di_luned=C3=AC?= seconda riga");
+    assert (h.cc == "Carla <carla@example.com>");
     assert (h.message_id == "<abc@example.com>");
     assert (h.has_attachment);
 

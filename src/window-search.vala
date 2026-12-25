@@ -337,7 +337,7 @@ public partial class Mail.Window {
         }
 
         /* Large / not-in-RAM: stream Letter disk index — no full-file split. */
-        var path = MailSession.header_list_cache_file (
+        var path = MailCache.header_list_cache_file (
             account.source_uid ?? account.uid,
             folder.full_name
         );
@@ -378,7 +378,7 @@ public partial class Mail.Window {
                     }
                     continue;
                 }
-                var parts = line.split ("\t", 11);
+                var parts = line.split ("\t", HEADER_CACHE_COLUMNS);
                 var message = message_from_header_cache_parts (folder, parts, outgoing);
                 if (message != null && message_matches_search (message))
                     add_search_hit (results, seen, message);

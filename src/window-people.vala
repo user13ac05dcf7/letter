@@ -169,8 +169,7 @@ public partial class Mail.Window {
     }
 
     private bool people_sync_busy () {
-        return this.startup_sync_active || this.scheduled_sync_active
-            || this.folder_sync_active || this.camel_align_busy;
+        return this.sync != null && this.sync.alive && this.sync.header_work ();
     }
 
     /* Header lists change in bursts during sync; rebuild once they settle.
@@ -286,8 +285,8 @@ public partial class Mail.Window {
                         continue;
                     seen_ids.set (message.msgid_hash, 1);
                 }
-                /* Only Camel and the header cache hand over addresses; IMAP and
-                 * Graph rows have raw headers, which give the same. */
+                /* The header cache hands over addresses; rows fresh from the
+                 * server have raw headers, which give the same. */
                 Utils.fill_people_addresses (message);
                 result.add (message);
             }
@@ -563,7 +562,7 @@ public partial class Mail.Window {
             if (cached == null) {
                 /* Disk lists change only through save_header_list_cache (),
                  * which counts its writes, or when the account is reset. */
-                var path = MailSession.header_list_cache_file (
+                var path = MailCache.header_list_cache_file (
                     account.source_uid ?? account.uid,
                     folder.full_name
                 );

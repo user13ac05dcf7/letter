@@ -65,11 +65,6 @@
       <summary>UI icon set</summary>
       <description>Toolbar and list icons: system theme (value adwaita) or Letter’s IconOven set. Takes effect on the next launch. Outside GNOME, Letter always uses IconOven.</description>
     </key>
-    <key name="account-rail-enabled" type="b">
-      <default>true</default>
-      <summary>Enable accounts rail</summary>
-      <description>Whether the account switcher rail is shown.</description>
-    </key>
     <key name="account-rail" type="s">
       <choices>
         <choice value="default"/>
@@ -175,6 +170,11 @@
       <summary>Desktop notifications</summary>
       <description>Show a notification when new mail arrives, with actions to archive or delete it.</description>
     </key>
+    <key name="notifications-inbox-only" type="b">
+      <default>false</default>
+      <summary>Notify only for the main Inbox</summary>
+      <description>When enabled, new-mail notifications come only from each account's main Inbox, not from its subfolders or other folders.</description>
+    </key>
     <key name="notification-sound" type="s">
       <default>'message-new-instant'</default>
       <summary>Notification sound</summary>
@@ -236,15 +236,16 @@
       <description>Last completed welcome tour content version. Bump WELCOME_TOUR_VERSION in code to force the tour again.</description>
     </key>
 
-    <key name="use-goa-accounts" type="b">
-      <default>true</default>
-      <summary>Use GNOME Online Accounts</summary>
-      <description>When enabled, Letter lists GNOME Online Accounts alongside Letter Identity. Disable to use only in-app Identity accounts. LETTER_SKIP_GOA=1 always disables GOA.</description>
+    <key name="goa-removed-from-letter" type="as">
+      <default>[]</default>
+      <summary>Online Accounts entries removed from Letter</summary>
+      <description>GNOME Online Accounts ids the user removed from Letter. Letter does not add them again by itself.</description>
     </key>
-    <key name="goa-accounts-prompted" type="b">
-      <default>false</default>
-      <summary>GOA accounts prompt shown</summary>
-      <description>Whether the user has answered the first-run question about using GNOME Online Accounts.</description>
+
+    <key name="exchange-ending-told" type="as">
+      <default>[]</default>
+      <summary>Exchange accounts told that support is ending</summary>
+      <description>GNOME Online Accounts ids of Exchange accounts whose owner has seen the notice that Exchange support is ending.</description>
     </key>
 
     <key name="settings-migrated" type="b">

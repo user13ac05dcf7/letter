@@ -22,6 +22,9 @@ void test_full_header () {
             {"emailAddress": {"name": "Anna", "address": "anna@example.com"}},
             {"emailAddress": {"name": "", "address": "bob@example.com"}}
         ],
+        "ccRecipients": [
+            {"emailAddress": {"name": "Carla", "address": "carla@example.com"}}
+        ],
         "receivedDateTime": "2026-12-09T09:10:37Z",
         "isRead": false,
         "flag": {"flagStatus": "flagged"},
@@ -34,13 +37,14 @@ void test_full_header () {
     assert (h.subject == "Fattura dicembre");
     assert (h.from != null && h.from.contains ("acquisti@example.com"));
     assert (h.to != null && h.to.contains ("anna@example.com") && h.to.contains ("bob@example.com"));
+    assert (h.cc != null && h.cc.contains ("carla@example.com"));
     assert (h.received == "2026-12-09T09:10:37Z");
     assert (!h.seen);
     assert (h.flagged);
     assert (h.has_attachment);
     assert (h.internet_message_id == "<x1@example.com>");
     assert (h.preview == "In allegato la fattura");
-    var all = HeaderField.SUBJECT | HeaderField.FROM | HeaderField.TO | HeaderField.DATE
+    var all = HeaderField.SUBJECT | HeaderField.FROM | HeaderField.TO | HeaderField.CC | HeaderField.DATE
         | HeaderField.SEEN | HeaderField.FLAGGED | HeaderField.ATTACH | HeaderField.PREVIEW
         | HeaderField.MSGID | HeaderField.CONVERSATION | HeaderField.PARSED;
     assert (h.present == all);

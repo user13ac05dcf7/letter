@@ -13,14 +13,15 @@ public class Mail.ImapMailBackend : Object, MailBackend {
     /* Per align call (until-done): 4×500 so Window can paint/save between slices. */
     public const uint LIST_HEADER_UNTIL_DONE_SLICES = 4;
 
-    private bool _header_sync_busy;
+    private int header_sync_depth;
+    private HashTable<string, ListOutcome> list_outcomes = new HashTable<string, ListOutcome> (str_hash, str_equal);
     private bool _last_list_refresh_incomplete;
     private bool _last_list_refresh_failed;
     private bool _last_list_refresh_completed;
     private bool _last_list_refresh_authoritative;
 
     public bool header_sync_busy {
-        get { return this._header_sync_busy; }
+        get { return this.header_sync_depth > 0; }
     }
     public bool last_list_refresh_incomplete {
         get { return this._last_list_refresh_incomplete; }
@@ -109,6 +110,7 @@ public class Mail.ImapMailBackend : Object, MailBackend {
         public GenericArray<string> uids;
         public string flag_atom; /* \\Seen / \\Flagged */
         public bool add;
+        public uint attempts;
     }
 
     private class TransferJob {
@@ -117,6 +119,7 @@ public class Mail.ImapMailBackend : Object, MailBackend {
         public Folder destination;
         public GenericArray<string> uids;
         public bool delete_original;
+        public uint attempts;
     }
 
     public ImapMailBackend () {
@@ -179,12 +182,12 @@ public class Mail.ImapMailBackend : Object, MailBackend {
         try {
             var names = client.list_mailboxes (cancellable);
             /* Same nest / Gmail lift / sort_rank / flatten as Camel list_folders. */
-            var folders = MailSession.folders_from_imap_paths (names);
+            var folders = MailCache.folders_from_imap_paths (names);
             for (uint i = 0; i < folders.length; i++) {
                 var folder = folders[i];
                 /* Display leaf in Unicode; full_name stays wire Modified UTF-7 for SELECT. */
                 folder.name = LetterImap.Client.decode_mailbox_name (folder.name);
-                MailSession.apply_folder_display_name (folder);
+                MailCache.apply_folder_display_name (folder);
 
                 if (folder.is_gmail_namespace || folder.is_virtual_view)
                     continue;
@@ -226,10 +229,13 @@ public class Mail.ImapMailBackend : Object, MailBackend {
             this._last_list_refresh_failed = false;
             this._last_list_refresh_incomplete = false;
             this._last_list_refresh_authoritative = false;
+            this.list_outcomes.set (folder_key (account, folder), new ListOutcome () {
+                completed = true,
+            });
             return previous ?? new GenericArray<Message> ();
         }
 
-        this._header_sync_busy = true;
+        this.header_sync_depth++;
         this._last_list_refresh_incomplete = false;
         this._last_list_refresh_failed = false;
         this._last_list_refresh_completed = false;
@@ -261,18 +267,26 @@ public class Mail.ImapMailBackend : Object, MailBackend {
             yield;
             if (error != null) {
                 this._last_list_refresh_failed = true;
+                this.list_outcomes.set (folder_key (account, folder), new ListOutcome () {
+                    failed = true,
+                });
                 throw error;
             }
             this._last_list_refresh_incomplete = incomplete;
             this._last_list_refresh_completed = !incomplete;
             this._last_list_refresh_authoritative = !incomplete;
+            this.list_outcomes.set (folder_key (account, folder), new ListOutcome () {
+                incomplete = incomplete,
+                completed = !incomplete,
+                authoritative = !incomplete,
+            });
             var listed = result ?? new GenericArray<Message> ();
             sort_by_date_desc (listed);
             /* Tip (incomplete): merge into prior Letter headers so a 2500-cap
              * FETCH never drops older UIDs already on disk/RAM.
              * Until-done slices accumulate inside list_messages_sync — do not
              * tip-merge on the finished walk (that would keep deleted ghosts). */
-            var until_done = refresh_timeout_seconds == MailSession.REFRESH_INFO_FORCE_UNTIL_DONE;
+            var until_done = refresh_timeout_seconds == MailCache.REFRESH_INFO_FORCE_UNTIL_DONE;
             if (incomplete && !until_done && previous != null && previous.length > 0)
                 listed = merge_tip_into_previous (previous, listed);
             /* Keep local-sent-* until the server UID lands (subject/date match). */
@@ -284,8 +298,27 @@ public class Mail.ImapMailBackend : Object, MailBackend {
                 prune_orphan_bodies (account, folder, listed);
             return listed;
         } finally {
-            this._header_sync_busy = false;
+            this.header_sync_depth--;
         }
+    }
+
+    public ListOutcome list_outcome (Account account, Folder folder) {
+        return this.list_outcomes.get (folder_key (account, folder))
+            ?? new ListOutcome () { failed = true };
+    }
+
+    public bool folder_has_pending_mutations (Account account, Folder folder) {
+        for (uint i = 0; i < this.flag_queue.length; i++) {
+            var job = this.flag_queue[i];
+            if (imap_job_touches_folder (account, folder, job.account, job.folder))
+                return true;
+        }
+        for (uint i = 0; i < this.transfer_queue.length; i++) {
+            var job = this.transfer_queue[i];
+            if (imap_job_touches_folder (account, folder, job.account, job.from, job.destination))
+                return true;
+        }
+        return false;
     }
 
     private GenericArray<Message> list_messages_sync (
@@ -297,7 +330,7 @@ public class Mail.ImapMailBackend : Object, MailBackend {
         out bool incomplete
     ) throws Error {
         incomplete = false;
-        var until_done = refresh_timeout_seconds == MailSession.REFRESH_INFO_FORCE_UNTIL_DONE;
+        var until_done = refresh_timeout_seconds == MailCache.REFRESH_INFO_FORCE_UNTIL_DONE;
         if (Account.looks_like_graph_folder_id (folder.full_name)) {
             throw new IOError.FAILED (
                 _("Folder “%s” still has a Graph id (AQMk…). Re-open the account with LETTER_MS_MAIL=graph, or clear the folder cache and use IMAP.")
@@ -548,6 +581,7 @@ public class Mail.ImapMailBackend : Object, MailBackend {
             if (date <= 0)
                 date = parse_imap_internaldate (h.internal_date);
             var to_raw = decode_rfc2047 (h.to) ?? "";
+            var cc_raw = decode_rfc2047 (h.cc) ?? "";
             var outgoing_folder = folder.kind == FolderKind.SENT
                 || folder.kind == FolderKind.DRAFTS;
             listed.add (new Message () {
@@ -557,6 +591,8 @@ public class Mail.ImapMailBackend : Object, MailBackend {
                 from_header = from_raw,
                 to = to_raw,
                 to_header = to_raw.length > 0 ? to_raw : null,
+                cc = cc_raw,
+                cc_header = cc_raw.length > 0 ? cc_raw : null,
                 date = date,
                 seen = h.seen,
                 flagged = h.flagged,
@@ -568,8 +604,8 @@ public class Mail.ImapMailBackend : Object, MailBackend {
                 list_address = outgoing_folder && to_raw.length > 0
                     ? to_raw
                     : format_from_display (from_raw),
-                msgid_hash = MailSession.hash_message_id_raw (msgid),
-                msgid_refs = MailSession.msgid_refs_from_raw_headers (in_reply, references),
+                msgid_hash = MailCache.hash_message_id_raw (msgid),
+                msgid_refs = MailCache.msgid_refs_from_raw_headers (in_reply, references),
             });
         }
     }
@@ -799,15 +835,6 @@ public class Mail.ImapMailBackend : Object, MailBackend {
             );
         }
         return added;
-    }
-
-    /* Headers of the Letter engines carry their previews already. */
-    public async HashTable<string, string>? store_missing_previews (
-        Account account,
-        Folder folder,
-        Cancellable? cancellable = null
-    ) throws Error {
-        return null;
     }
 
     public async int local_uid_count (
@@ -1165,7 +1192,7 @@ public class Mail.ImapMailBackend : Object, MailBackend {
                 cutoff = then.to_unix ();
         }
 
-        uint limit = MailSession.PREFETCH_NETWORK_CHUNK;
+        uint limit = MailCache.PREFETCH_NETWORK_CHUNK;
         var cursor_key = prefetch_cursor_key (account, folder);
         ensure_prefetch_cursors_loaded ();
         int start = 0;
@@ -1358,7 +1385,7 @@ public class Mail.ImapMailBackend : Object, MailBackend {
         if (this.prefetch_cursors_loaded)
             return;
         this.prefetch_cursors_loaded = true;
-        var path = MailSession.prefetch_cursor_cache_file ();
+        var path = MailCache.prefetch_cursor_cache_file ();
         if (!FileUtils.test (path, FileTest.IS_REGULAR))
             return;
         try {
@@ -1385,7 +1412,7 @@ public class Mail.ImapMailBackend : Object, MailBackend {
 
     private void save_prefetch_cursors () {
         try {
-            File.new_for_path (MailSession.prefetch_cursor_cache_dir ()).make_directory_with_parents ();
+            File.new_for_path (MailCache.prefetch_cursor_cache_dir ()).make_directory_with_parents ();
         } catch (Error e) {
             if (!(e is IOError.EXISTS)) {
                 debug ("ImapMailBackend: prefetch cursor dir: %s", e.message);
@@ -1397,7 +1424,7 @@ public class Mail.ImapMailBackend : Object, MailBackend {
             key.set_integer ("cursors", ck, value);
         });
         try {
-            key.save_to_file (MailSession.prefetch_cursor_cache_file ());
+            key.save_to_file (MailCache.prefetch_cursor_cache_file ());
         } catch (Error e) {
             debug ("ImapMailBackend: could not write prefetch cursors: %s", e.message);
         }
@@ -1405,7 +1432,7 @@ public class Mail.ImapMailBackend : Object, MailBackend {
 
     private static void delete_prefetch_cursor_file () {
         try {
-            File.new_for_path (MailSession.prefetch_cursor_cache_file ()).delete ();
+            File.new_for_path (MailCache.prefetch_cursor_cache_file ()).delete ();
         } catch (Error e) {
             if (!(e is IOError.NOT_FOUND))
                 debug ("ImapMailBackend: could not delete prefetch cursors: %s", e.message);
@@ -2117,8 +2144,15 @@ public class Mail.ImapMailBackend : Object, MailBackend {
         Account? scope_account = null,
         Folder? scope_folder = null
     ) throws Error {
-        if (this.flush_running)
+        if (this.flush_running) {
+            /* Wait for the flush in progress: the caller reads the server
+             * next and must not see a move that is still on its way. */
+            while (this.flush_running) {
+                Timeout.add (100, flush_queues_async.callback);
+                yield;
+            }
             return;
+        }
         this.flush_running = true;
         try {
             uint fi = 0;
@@ -2131,15 +2165,31 @@ public class Mail.ImapMailBackend : Object, MailBackend {
                     continue;
                 }
                 this.flag_queue.remove_index (fi);
-                yield run_on_imap_thread (() => {
-                    var client = open_client (job.account, cancellable);
-                    try {
-                        client.select (job.folder.full_name, cancellable);
-                        client.uid_store_flags (job.uids, job.flag_atom, job.add, cancellable);
-                    } finally {
-                        client.logout (null);
+                try {
+                    yield run_on_imap_thread (() => {
+                        var client = open_client (job.account, cancellable);
+                        try {
+                            client.select (job.folder.full_name, cancellable);
+                            client.uid_store_flags (job.uids, job.flag_atom, job.add, cancellable);
+                        } finally {
+                            client.logout (null);
+                        }
+                    });
+                } catch (Error e) {
+                    /* The job used to be lost here (removed, then the error
+                     * escaped). Keep it unless the server keeps refusing. */
+                    if (!keep_failed_job (ref job.attempts, e, "flag %s in “%s”".printf (
+                            job.flag_atom, job.folder.name))) {
+                        maybe_clear_folder_pending_flags (job.account, job.folder);
+                        continue;
                     }
-                });
+                    this.flag_queue.insert ((int) fi, job);
+                    if (MutationErrors.is_permanent (e)) {
+                        fi++;
+                        continue;
+                    }
+                    throw e;
+                }
                 maybe_clear_folder_pending_flags (job.account, job.folder);
                 Utils.sync_log ("imap flag flushed %s %s %u in “%s”".printf (
                     job.add ? "+" : "-",
@@ -2162,18 +2212,39 @@ public class Mail.ImapMailBackend : Object, MailBackend {
                 uint limit = uint.min (job.uids.length, 25);
                 for (uint i = 0; i < limit; i++)
                     chunk.add (job.uids[i]);
-                yield run_on_imap_thread (() => {
-                    var client = open_client (job.account, cancellable);
-                    try {
-                        client.select (job.from.full_name, cancellable);
-                        if (job.delete_original)
-                            client.uid_move (chunk, job.destination.full_name, cancellable);
-                        else
-                            client.uid_copy (chunk, job.destination.full_name, cancellable);
-                    } finally {
-                        client.logout (null);
+                try {
+                    yield run_on_imap_thread (() => {
+                        var client = open_client (job.account, cancellable);
+                        try {
+                            client.select (job.from.full_name, cancellable);
+                            if (job.delete_original)
+                                client.uid_move (chunk, job.destination.full_name, cancellable);
+                            else
+                                client.uid_copy (chunk, job.destination.full_name, cancellable);
+                        } finally {
+                            client.logout (null);
+                        }
+                    });
+                } catch (Error e) {
+                    var what = "%s “%s” → “%s”".printf (
+                        job.delete_original ? "move" : "copy",
+                        job.from.name,
+                        job.destination.name
+                    );
+                    if (!keep_failed_job (ref job.attempts, e, what)) {
+                        /* Give the messages back to the source folder. */
+                        for (uint i = 0; i < job.uids.length; i++)
+                            unretire_moved_uid (job.account, job.from, job.uids[i]);
+                        this.transfer_queue.remove_index (ti);
+                        transfer_failed (job.account, job.from, job.uids, e.message);
+                        continue;
                     }
-                });
+                    if (MutationErrors.is_permanent (e)) {
+                        ti++;
+                        continue;
+                    }
+                    throw e;
+                }
                 for (uint i = 0; i < chunk.length; i++) {
                     unretire_moved_uid (job.account, job.from, chunk[i]);
                     if (job.delete_original)
@@ -2194,6 +2265,24 @@ public class Mail.ImapMailBackend : Object, MailBackend {
         } finally {
             this.flush_running = false;
         }
+    }
+
+    /* Count a failed push and say whether to keep the job. Only answers from
+     * the server count: offline, the job waits however long it takes. */
+    private static bool keep_failed_job (ref uint attempts, Error e, string what) {
+        if (e is IOError.CANCELLED)
+            return true;
+        if (MutationErrors.server_answered (e))
+            attempts++;
+        var limit = MutationErrors.is_permanent (e)
+            ? MutationErrors.PERMANENT_ATTEMPTS
+            : MutationErrors.TRANSIENT_ATTEMPTS;
+        if (attempts < limit) {
+            Utils.sync_log ("imap %s failed (try %u): %s".printf (what, attempts, e.message));
+            return true;
+        }
+        Utils.sync_log ("imap %s dropped after %u tries: %s".printf (what, attempts, e.message));
+        return false;
     }
 
     private void maybe_clear_folder_pending_flags (Account account, Folder folder) {
@@ -2274,35 +2363,31 @@ public class Mail.ImapMailBackend : Object, MailBackend {
         for (uint i = 0; i < bcc_list.length; i++)
             recipients.add (LetterSmtp.MimeBuilder.extract_email (bcc_list[i]));
 
-        var smtp_host = resolve_smtp_host (id_acc);
-        uint16 smtp_port = (uint16) (id_acc.smtp_port > 0 ? id_acc.smtp_port : 465);
-        var starttls = smtp_port == 587;
-        var user = id_acc.username ?? id_acc.email;
+        var target = smtp_target (id_acc);
+        var smtp_host = target.host;
+        var smtp_port = target.port;
+        var starttls = target.starttls;
+        var user = target.user;
         string? password = null;
         string? access = null;
-        if (id_acc.uses_oauth2 ()) {
+        if (id_acc.uses_oauth2 ())
             access = IdentityOAuth.ensure_access_token_sync (id_acc);
-        } else {
-            password = IdentitySecrets.lookup_password (id_acc.id);
-            if (password == null || password.length == 0) {
-                throw new IOError.NOT_FOUND (
-                    _("No password in libsecret for “%s”.").printf (id_acc.email)
-                );
-            }
-        }
+        else if (target.auth)
+            password = mail_password (id_acc, true);
+        var accept_invalid = target.accept_invalid;
 
         send_starting ();
         try {
             var pass_copy = password;
             var token_copy = access;
             yield run_on_imap_thread (() => {
-                var smtp = new LetterSmtp.Client ();
+                var smtp = new LetterSmtp.Client () { accept_invalid = accept_invalid };
                 try {
                     smtp.connect_host (smtp_host, smtp_port, starttls, cancellable);
                     smtp.ehlo (smtp_host, cancellable);
                     if (token_copy != null)
                         smtp.auth_xoauth2 (user, token_copy, cancellable);
-                    else
+                    else if (pass_copy != null)
                         smtp.auth_login (user, pass_copy, cancellable);
                     smtp.send_mail (identity.address, recipients, rfc822, cancellable);
                 } finally {
@@ -2357,6 +2442,104 @@ public class Mail.ImapMailBackend : Object, MailBackend {
                 );
             }
         }
+    }
+
+    /**
+     * One message already built, straight through the account's SMTP server
+     * (worker thread). Used for calendar answers: no Sent copy, no outbox.
+     */
+    public static void send_raw_sync (IdentityAccount id_acc, string from_addr,
+                                      GenericArray<string> recipients, string rfc822,
+                                      Cancellable? cancellable = null) throws Error {
+        var target = smtp_target (id_acc);
+        var host = target.host;
+        var port = target.port;
+        var user = target.user;
+        string? password = null;
+        string? access = null;
+        if (id_acc.uses_oauth2 ())
+            access = IdentityOAuth.ensure_access_token_sync (id_acc);
+        else if (target.auth)
+            password = mail_password (id_acc, true);
+        var smtp = new LetterSmtp.Client () { accept_invalid = target.accept_invalid };
+        try {
+            smtp.connect_host (host, port, target.starttls, cancellable);
+            smtp.ehlo (host, cancellable);
+            if (access != null)
+                smtp.auth_xoauth2 (user, access, cancellable);
+            else if (password != null)
+                smtp.auth_login (user, password, cancellable);
+            smtp.send_mail (from_addr, recipients, rfc822, cancellable);
+        } finally {
+            smtp.quit (null);
+            if (password != null)
+                Secret.password_wipe (password);
+        }
+    }
+
+    /* Where to reach a server: a GOA IMAP/SMTP account keeps its settings
+     * in Online Accounts and is read each time. */
+    internal class Target {
+        public string host = "";
+        public uint16 port;
+        public bool starttls;
+        public bool accept_invalid;
+        public bool auth = true;
+        public string user = "";
+    }
+
+    internal static Target imap_target (IdentityAccount acc) throws Error {
+        var t = new Target ();
+        if (acc.uses_goa_password ()) {
+            var s = IdentityGoa.mail_settings_sync (acc);
+            if (s.imap_plain)
+                throw new IOError.NOT_SUPPORTED (
+                    _("“%s” uses an unencrypted connection, which Letter does not support.").printf (acc.email));
+            t.host = s.imap_host;
+            t.port = s.imap_port;
+            t.starttls = s.imap_starttls;
+            t.accept_invalid = s.imap_accept_invalid;
+            t.user = s.imap_user.length > 0 ? s.imap_user : acc.email;
+            return t;
+        }
+        t.host = acc.imap_host;
+        t.port = (uint16) (acc.imap_port > 0 ? acc.imap_port : 993);
+        t.user = acc.username ?? acc.email;
+        return t;
+    }
+
+    internal static Target smtp_target (IdentityAccount acc) throws Error {
+        var t = new Target ();
+        if (acc.uses_goa_password ()) {
+            var s = IdentityGoa.mail_settings_sync (acc);
+            if (s.smtp_plain)
+                throw new IOError.NOT_SUPPORTED (
+                    _("“%s” uses an unencrypted connection, which Letter does not support.").printf (acc.email));
+            t.host = s.smtp_host.length > 0 ? s.smtp_host : resolve_smtp_host (acc);
+            t.port = s.smtp_port;
+            t.starttls = s.smtp_starttls;
+            t.accept_invalid = s.smtp_accept_invalid;
+            t.auth = s.smtp_auth;
+            t.user = s.smtp_user.length > 0 ? s.smtp_user : acc.email;
+            return t;
+        }
+        t.host = resolve_smtp_host (acc);
+        t.port = (uint16) (acc.smtp_port > 0 ? acc.smtp_port : 465);
+        t.starttls = t.port == 587;
+        t.user = acc.username ?? acc.email;
+        return t;
+    }
+
+    /* The password of a password account: GOA's for a GOA account. */
+    internal static string mail_password (IdentityAccount acc, bool smtp) throws Error {
+        string? password;
+        if (acc.uses_goa_password ())
+            password = IdentityGoa.password_sync (acc, smtp ? "smtp-password" : "imap-password");
+        else
+            password = IdentitySecrets.lookup_password (acc.id);
+        if (password == null || password.length == 0)
+            throw new IOError.NOT_FOUND (_("No password in libsecret for “%s”.").printf (acc.email));
+        return password;
     }
 
     private static string resolve_smtp_host (IdentityAccount acc) {
@@ -2825,6 +3008,8 @@ public class Mail.ImapMailBackend : Object, MailBackend {
             from = from_disp,
             to = to_disp,
             cc = cc ?? "",
+            to_header = to_disp.length > 0 ? to_disp : null,
+            cc_header = (cc != null && cc.strip ().length > 0) ? cc.strip () : null,
             list_address = to_disp.length > 0 ? to_disp : from_disp,
             date = new DateTime.now_local ().to_unix (),
             seen = true,
@@ -2833,15 +3018,15 @@ public class Mail.ImapMailBackend : Object, MailBackend {
             preview = preview.length > 0 ? preview : null,
             has_attachment = attachments != null && attachments.length > 0,
             important = high_priority,
-            msgid_hash = MailSession.hash_message_id_raw (msgid),
-            msgid_refs = MailSession.msgid_refs_from_raw_headers (in_reply, references),
-            conversation_key = MailSession.conversation_key_from_raw_headers (
+            msgid_hash = MailCache.hash_message_id_raw (msgid),
+            msgid_refs = MailCache.msgid_refs_from_raw_headers (in_reply, references),
+            conversation_key = MailCache.conversation_key_from_raw_headers (
                 header_value (hdrs, "conversation-id"),
                 header_value (hdrs, "x-gm-thrid"),
                 header_value (hdrs, "thread-index")
             ),
         };
-        MailSession.apply_reply_thread (sent, reply_of);
+        MailCache.apply_reply_thread (sent, reply_of);
         return sent;
     }
 
@@ -2850,6 +3035,146 @@ public class Mail.ImapMailBackend : Object, MailBackend {
         var id = account.source_uid ?? account.uid;
         if (id != null && id.length > 0)
             IdentityCatalog.wipe_local_library_files (id);
+    }
+
+    /**
+     * Letter 1.x left this account's mail in Camel's IMAP cache (one raw
+     * message per UID). Move it into the engine's cache for every folder whose
+     * UIDVALIDITY still matches the server, and send the flag changes Camel
+     * had not written yet. Blocking: call from a worker thread.
+     *
+     * @return messages moved
+     */
+    public uint import_camel_cache_sync (
+        Account account,
+        string camel_dir,
+        string camel_uid,
+        Cancellable? cancellable = null
+    ) throws Error {
+        var db = CamelMigration.open_db (camel_dir, cancellable);
+        var client = open_client (account, cancellable);
+        uint moved = 0;
+        try {
+            var names = client.list_mailboxes (cancellable);
+            var delimiter = client.delimiter;
+            var by_path = new HashTable<string, string> (str_hash, str_equal);
+            for (uint i = 0; i < names.length; i++) {
+                var path = CamelMigration.imap_folder_path (
+                    LetterImap.Client.decode_mailbox_name (names[i]), delimiter);
+                by_path.set (path.ascii_casecmp ("INBOX") == 0 ? "INBOX" : path, names[i]);
+            }
+            /* Camel folder name → server name, for folders whose UIDs still hold. */
+            var reusable = new HashTable<string, string> (str_hash, str_equal);
+            var paths = new GenericArray<string> ();
+            CamelMigration.imap_folder_paths (Path.build_filename (camel_dir, "folders"), null, paths);
+            for (uint i = 0; i < paths.length; i++) {
+                var path = paths[i];
+                var wire = by_path.get (path.ascii_casecmp ("INBOX") == 0 ? "INBOX" : path);
+                if (wire == null)
+                    continue;
+                var validity = CamelMigration.imap_validity (db, path);
+                uint64 server_validity = 0;
+                try {
+                    server_validity = client.uidvalidity (wire, cancellable);
+                } catch (LetterImap.Error e) {
+                    continue; /* \\Noselect and the like */
+                }
+                if (validity == 0 || validity != server_validity) {
+                    message ("Camel import: “%s” changed on the server, not reused", path);
+                    continue;
+                }
+                var flags = CamelMigration.uids_with_flags (db, path);
+                CamelMigration.progress_add_total ((int) flags.size ());
+                var folder = new Folder () { name = path, full_name = wire };
+                CamelMigration.each_cached (CamelMigration.imap_folder_dir (camel_dir, path), (file) => {
+                    var uid = Path.get_basename (file);
+                    CamelMigration.progress_step (path);
+                    uint64 number;
+                    if (!uint64.try_parse (uid, out number) || !flags.contains (uid))
+                        return;
+                    if ((flags.get (uid) & CamelMigration.FLAG_DELETED) != 0)
+                        return;
+                    if (CamelMigration.move_file (file, body_file (account, folder, uid)))
+                        moved++;
+                });
+                try {
+                    replay_camel_flags (client, wire, flags, cancellable);
+                } catch (LetterImap.Error e) {
+                    message ("Camel import: flags of “%s”: %s", path, e.message);
+                }
+                CamelMigration.move_body_index (camel_uid, account.source_uid ?? account.uid, path, wire);
+                reusable.set (path, wire);
+            }
+            replay_camel_transfers (client, camel_uid, reusable, by_path, cancellable);
+        } finally {
+            client.logout (null);
+        }
+        return moved;
+    }
+
+    /** Before the account switches: no engine is running for it yet. */
+    public static uint import_camel_cache_for (
+        IdentityAccount identity,
+        string camel_uid,
+        Cancellable? cancellable = null
+    ) throws Error {
+        var backend = new ImapMailBackend ();
+        return backend.import_camel_cache_sync (identity.to_account (),
+            CamelMigration.cache_dir (camel_uid), camel_uid, cancellable);
+    }
+
+    /** Moves and copies Letter 1.x had queued but not sent (offline at quit). */
+    private static void replay_camel_transfers (
+        LetterImap.Client client,
+        string camel_uid,
+        HashTable<string, string> reusable,
+        HashTable<string, string> by_path,
+        Cancellable? cancellable
+    ) {
+        var jobs = CamelMigration.pending_transfers (camel_uid);
+        for (uint i = 0; i < jobs.length; i++) {
+            var job = jobs[i];
+            var from = reusable.get (job.from.ascii_casecmp ("INBOX") == 0 ? "INBOX" : job.from);
+            var to = by_path.get (job.destination.ascii_casecmp ("INBOX") == 0 ? "INBOX" : job.destination);
+            if (from == null || to == null)
+                continue;
+            try {
+                client.select (from, cancellable);
+                if (job.delete_original)
+                    client.uid_move (job.uids, to, cancellable);
+                else
+                    client.uid_copy (job.uids, to, cancellable);
+                message ("Camel import: sent %u queued %s from “%s”", job.uids.length,
+                    job.delete_original ? "moves" : "copies", job.from);
+            } catch (Error e) {
+                message ("Camel import: queued transfer from “%s”: %s", job.from, e.message);
+            }
+        }
+    }
+
+    private static void replay_camel_flags (
+        LetterImap.Client client,
+        string mailbox,
+        HashTable<string, uint32> flags,
+        Cancellable? cancellable
+    ) throws Error {
+        var seen = new GenericArray<string> ();
+        var unseen = new GenericArray<string> ();
+        var flagged = new GenericArray<string> ();
+        var unflagged = new GenericArray<string> ();
+        flags.foreach ((uid, value) => {
+            if ((value & CamelMigration.FLAG_FOLDER_FLAGGED) == 0)
+                return;
+            ((value & CamelMigration.FLAG_SEEN) != 0 ? seen : unseen).add (uid);
+            ((value & CamelMigration.FLAG_FLAGGED) != 0 ? flagged : unflagged).add (uid);
+        });
+        if (seen.length + unseen.length == 0)
+            return;
+        client.select (mailbox, cancellable);
+        client.uid_store_flags (seen, "\\Seen", true, cancellable);
+        client.uid_store_flags (unseen, "\\Seen", false, cancellable);
+        client.uid_store_flags (flagged, "\\Flagged", true, cancellable);
+        client.uid_store_flags (unflagged, "\\Flagged", false, cancellable);
     }
 
     private LetterImap.Client open_client (Account account, Cancellable? cancellable) throws Error {
@@ -2870,14 +3195,13 @@ public class Mail.ImapMailBackend : Object, MailBackend {
                 _("No Identity account for “%s”.").printf (account.email ?? account.uid)
             );
         }
-        var host = id_acc.imap_host;
-        uint16 port = (uint16) id_acc.imap_port;
-        if (port == 0)
-            port = 993;
-        var user = id_acc.username ?? id_acc.email;
+        var target = imap_target (id_acc);
+        var host = target.host;
+        var port = target.port;
+        var user = target.user;
 
         var client = new LetterImap.Client ();
-        client.connect_tls (host, port, cancellable);
+        client.connect_secure (host, port, target.starttls, target.accept_invalid, cancellable);
         if (id_acc.uses_oauth2 ()) {
             var access = IdentityOAuth.ensure_access_token_sync (id_acc);
             try {
@@ -2901,12 +3225,7 @@ public class Mail.ImapMailBackend : Object, MailBackend {
                 client.authenticate_xoauth2 (user, access, cancellable);
             }
         } else {
-            var password = IdentitySecrets.lookup_password (id_acc.id);
-            if (password == null || password.length == 0) {
-                throw new IOError.NOT_FOUND (
-                    _("No password in libsecret for “%s”.").printf (id_acc.email)
-                );
-            }
+            var password = mail_password (id_acc, false);
             client.login (user, password, cancellable);
             Secret.password_wipe (password);
         }
@@ -4257,6 +4576,8 @@ public class Mail.ImapMailBackend : Object, MailBackend {
         var attachments = new GenericArray<Attachment> ();
         var images = new GenericArray<InlineImage> ();
         walk_mime_tree (headers, body, ref plain, ref html, attachments, images, 0);
+        /* A meeting request: the bar with its details and the answers. */
+        var invitation = CalendarStore.parse (find_calendar_part (headers, body, 0));
 
         uint64 inline_token = 0;
         string display_html;
@@ -4271,6 +4592,8 @@ public class Mail.ImapMailBackend : Object, MailBackend {
             rich = true;
         } else if (plain != null && plain.strip ().length > 0) {
             display_html = MessageContent.text_to_html (plain);
+        } else if (invitation != null) {
+            display_html = MessageContent.text_to_html (invitation.fallback_text ());
         } else {
             display_html = MessageContent.text_to_html (
                 _("This message has no readable content.")
@@ -4295,6 +4618,7 @@ public class Mail.ImapMailBackend : Object, MailBackend {
             inline_images = images.length > 0 ? images : null,
             has_remote_images = Utils.html_has_remote_images (display_html),
             attachments = attachments,
+            invitation = invitation,
             message_id = header_value (headers, "message-id"),
             in_reply_to = header_value (headers, "in-reply-to"),
             references = header_value (headers, "references"),
@@ -4347,6 +4671,35 @@ public class Mail.ImapMailBackend : Object, MailBackend {
         if (current != null && current == want)
             return value.str;
         return null;
+    }
+
+    /* The first iCalendar part (text/calendar, or an .ics file), decoded;
+     * null when the message carries none. */
+    private static string? find_calendar_part (string headers, string body, int depth) {
+        if (depth > 24)
+            return null;
+        var ct = header_value (headers, "content-type") ?? "text/plain";
+        var mime_type = mime_type_only (ct);
+        if (ct.down ().contains ("multipart/")) {
+            var boundary = mime_param (ct, "boundary");
+            if (boundary == null || boundary.length == 0)
+                return null;
+            var parts = split_mime_parts (body, boundary);
+            for (uint i = 0; i < parts.length; i++) {
+                string ph;
+                string pb;
+                split_headers_body (parts[i], out ph, out pb);
+                var found = find_calendar_part (ph, pb, depth + 1);
+                if (found != null)
+                    return found;
+            }
+            return null;
+        }
+        var filename = (mime_filename (headers, ct) ?? "").down ();
+        if (mime_type != "text/calendar" && mime_type != "application/ics" && !filename.has_suffix (".ics"))
+            return null;
+        var text = decode_part_text (headers, body, ct);
+        return text != null && text.contains ("BEGIN:VCALENDAR") ? text : null;
     }
 
     private static void walk_mime_tree (
@@ -4637,21 +4990,7 @@ public class Mail.ImapMailBackend : Object, MailBackend {
 
     /* Literal substitute — never Vala string.replace() (GRegex + abort). */
     private static string replace_literal_imap (string text, string old, string replacement) {
-        if (text.length == 0 || old.length == 0 || old == replacement)
-            return text;
-        int index = text.index_of (old);
-        if (index < 0)
-            return text;
-        var builder = new StringBuilder ();
-        int start = 0;
-        while (index >= 0) {
-            builder.append (text.substring (start, index - start));
-            builder.append (replacement);
-            start = index + old.length;
-            index = text.index_of (old, start);
-        }
-        builder.append (text.substring (start));
-        return builder.str;
+        return Utils.replace_literal (text, old, replacement);
     }
 
     private static Bytes? decode_part_bytes (string part_headers, string body) {
@@ -4705,9 +5044,10 @@ public class Mail.ImapMailBackend : Object, MailBackend {
     }
 
     internal static string decode_quoted_printable (string input) {
-        var sb = new StringBuilder ();
-        for (int i = 0; i < input.length; i++) {
-            if (input[i] == '=' && i + 2 < input.length) {
+        var length = input.length; /* strlen: not in the loop condition */
+        var sb = new StringBuilder.sized (length);
+        for (int i = 0; i < length; i++) {
+            if (input[i] == '=' && i + 2 < length) {
                 if (input[i + 1] == '\r' && input[i + 2] == '\n') {
                     i += 2;
                     continue;

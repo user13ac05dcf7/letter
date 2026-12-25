@@ -8,13 +8,11 @@ public class Mail.WelcomeTour : Object {
     private Gtk.Button next_button;
     private Gtk.Button accounts_button;
     private uint page_index;
-    private bool skip_goa;
     private Settings settings;
     private Adw.ComboRow? rail_color_row;
     private Gtk.Button? rail_color_button;
 
     public WelcomeTour () {
-        this.skip_goa = Environment.get_variable ("LETTER_SKIP_GOA") == "1";
         this.settings = new Settings (Config.APP_ID);
 
         this.carousel = new Adw.Carousel () {
@@ -26,16 +24,11 @@ public class Mail.WelcomeTour : Object {
         this.carousel.append (status_page (
             "mail-unread-symbolic",
             _("Welcome to Letter"),
-            _("Letter is designed for a modern email experience and it can be used on any desktop environment.\n\nOn GNOME, you can use Online Accounts so mail stays alongside Calendar and Contacts. Letter Identity is Letter’s own engine: solid and stable sync, smoother local search, and Google, Microsoft 365, or IMAP signed in from Letter.")
+            _("Letter is designed for a modern email experience and works on any desktop environment.\n\nAccounts sign in through GNOME Online Accounts, which keeps passwords and tokens safe in the system keyring. Letter’s own engine then syncs mail, calendars and contacts, with solid sync and fast local search.\n\nOn KDE, Cinnamon, Xfce and other desktops, Letter asks you to install Online Accounts the first time you add an account. It is a small set of light libraries: it changes neither the look nor the behaviour of your desktop.")
         ));
         this.carousel.append (build_appearance_page ());
 
-        string needs_body;
-        if (this.skip_goa) {
-            needs_body = _("Add a mail account in Letter: Google, Microsoft 365, or IMAP. Letter Identity includes what you need to sign in.");
-        } else {
-            needs_body = _("Add a mail account in Letter: Google, Microsoft 365, or IMAP. Letter Identity includes what you need to sign in.\n\nOn GNOME you can instead use Settings → Online Accounts.");
-        }
+        var needs_body = _("Add a mail account: Google, Microsoft (work, school or personal), or IMAP. The sign-in opens in Online Accounts.");
         var needs = status_page (
             "preferences-system-symbolic",
             _("Add your mail"),
@@ -152,18 +145,6 @@ public class Mail.WelcomeTour : Object {
             group.add (icons_row);
         }
 
-        migrate_account_rail_settings (this.settings);
-
-        var rail_enabled = new Adw.SwitchRow () {
-            title = _("Enable account rail"),
-            active = this.settings.get_boolean ("account-rail-enabled"),
-        };
-        rail_enabled.notify["active"].connect (() => {
-            this.settings.set_boolean ("account-rail-enabled", rail_enabled.active);
-            update_rail_color_visibility (rail_enabled.active);
-        });
-        group.add (rail_enabled);
-
         this.rail_color_row = new Adw.ComboRow () {
             title = _("Account rail colour"),
             model = new Gtk.StringList ({
@@ -201,16 +182,10 @@ public class Mail.WelcomeTour : Object {
         this.rail_color_button.clicked.connect (pick_rail_color);
         this.rail_color_row.add_suffix (this.rail_color_button);
 
-        update_rail_color_visibility (rail_enabled.active);
         update_rail_color_button ();
 
         page.append (group);
         return page;
-    }
-
-    private void update_rail_color_visibility (bool enabled) {
-        if (this.rail_color_row != null)
-            this.rail_color_row.visible = enabled;
     }
 
     private void update_rail_color_button () {
@@ -248,13 +223,6 @@ public class Mail.WelcomeTour : Object {
             (int) (rgba.green * 255.0 + 0.5),
             (int) (rgba.blue * 255.0 + 0.5)
         );
-    }
-
-    private static void migrate_account_rail_settings (Settings settings) {
-        if (settings.get_string ("account-rail") != "hide")
-            return;
-        settings.set_boolean ("account-rail-enabled", false);
-        settings.set_string ("account-rail", "default");
     }
 
     private static Adw.StatusPage status_page (string icon, string title, string description) {

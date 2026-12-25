@@ -53,8 +53,40 @@ public class Mail.IdentityEditDialog : Adw.Dialog {
             );
         }
         this.account = found;
-        this.oauth = found.uses_oauth2 ();
+        /* GOA accounts: servers and sign-in live in Online Accounts. */
+        this.oauth = found.uses_oauth2 () || found.uses_goa ();
         build_ui ();
+    }
+
+    /* Mail, calendars, contacts: applied at once, not by Save. Only for
+     * providers where Letter syncs more than mail. */
+    private void add_services (Adw.PreferencesPage page) {
+        if (!this.account.can_calendar ())
+            return;
+        var app = GLib.Application.get_default () as Application;
+        Account? live = null;
+        for (uint i = 0; app != null && i < app.accounts.items.get_n_items (); i++) {
+            var item = app.accounts.items.get_item (i) as Account;
+            if (item != null && (item.source_uid ?? item.uid) == this.account_id)
+                live = item;
+        }
+        var group = new AccountServicesGroup (true,
+            this.account.enabled && this.account.use_mail,
+            this.account.use_calendar, this.account.use_contacts,
+            live != null && live.goa_mail_off,
+            live != null && live.goa_calendar_off,
+            live != null && live.goa_contacts_off);
+        group.toggled.connect ((service, on) => {
+            if (app == null)
+                return;
+            app.set_account_service.begin (this.account_id, service, on, this, (obj, res) => {
+                if (app.set_account_service.end (res))
+                    account_updated (this.account_id);
+                else
+                    group.set_active (service, !on);
+            });
+        });
+        page.add (group);
     }
 
     private void build_ui () {
@@ -71,6 +103,7 @@ public class Mail.IdentityEditDialog : Adw.Dialog {
         };
 
         var page = new Adw.PreferencesPage ();
+        add_services (page);
 
         var basics = new Adw.PreferencesGroup () {
             title = _("Account"),
@@ -103,7 +136,11 @@ public class Mail.IdentityEditDialog : Adw.Dialog {
             var kind = (this.account.kind ?? "").down ();
             string conn_title;
             string conn_subtitle;
-            if (kind == "google") {
+            if (this.account.uses_goa ()) {
+                conn_title = kind == "google" ? _("Google")
+                    : (kind == "microsoft" || kind == "ms365") ? _("Microsoft") : _("IMAP");
+                conn_subtitle = _("Signed in through Online Accounts. Letter syncs the mail with its own engine; sign-in and permissions stay in Online Accounts.");
+            } else if (kind == "google") {
                 conn_title = _("Google");
                 conn_subtitle = _("Signed in with Google (OAuth2). Mail uses IMAP with XOAUTH2 — host and ports are fixed by Google.");
             } else if (kind == "microsoft" || kind == "ms365") {
@@ -121,6 +158,13 @@ public class Mail.IdentityEditDialog : Adw.Dialog {
                 title = conn_title,
                 subtitle = conn_subtitle,
             };
+            if (this.account.uses_goa ()) {
+                var open = new Gtk.Button.with_label (_("Online Accounts")) {
+                    valign = Gtk.Align.CENTER,
+                };
+                open.clicked.connect (() => IdentityGoa.open_add_account ());
+                row.add_suffix (open);
+            }
             connection.add (row);
             page.add (connection);
         } else {

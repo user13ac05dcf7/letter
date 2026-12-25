@@ -49,37 +49,6 @@ public class Mail.AccountStore : Object {
         sync_goa_source ();
     }
 
-    /** Env LETTER_SKIP_GOA=1 always wins; else GSettings use-goa-accounts. */
-    public bool goa_preference_enabled () {
-        var skip = Environment.get_variable ("LETTER_SKIP_GOA");
-        if (skip != null && skip == "1")
-            return false;
-        if (this.settings != null)
-            return this.settings.get_boolean ("use-goa-accounts");
-        return true;
-    }
-
-    /**
-     * Toggle GOA/EDS as an account source. Persists to GSettings when set.
-     * Caller should rebind the mail backend after accounts reload.
-     */
-    public async void set_use_goa_accounts (bool enabled) {
-        if (this.settings != null) {
-            this.settings.set_boolean ("use-goa-accounts", enabled);
-            this.settings.set_boolean ("goa-accounts-prompted", true);
-        }
-        var had = this.using_goa;
-        sync_goa_source ();
-        if (this.using_goa && !had) {
-            for (uint i = 0; i < this.sources.length; i++) {
-                if (this.sources[i] is GoaEdsAccountSource)
-                    yield this.sources[i].load ();
-            }
-        }
-        this.loaded = true;
-        rebuild_and_notify ();
-    }
-
     /* The GOA/EDS source is only worth starting when the host can answer.
      * On KDE / Cinnamon without either daemon it would still run Camel.init
      * on the main thread and fail two D-Bus connects on every launch.
@@ -89,9 +58,23 @@ public class Mail.AccountStore : Object {
         return Utils.has_gnome_online_accounts () || Utils.has_host_eds_registry ();
     }
 
+    /** Online Accounts installed while Letter runs: start using it now. */
+    public async void ensure_goa_source () {
+        var had = this.using_goa;
+        sync_goa_source ();
+        if (!this.using_goa || had)
+            return;
+        for (uint i = 0; i < this.sources.length; i++) {
+            if (this.sources[i] is GoaEdsAccountSource)
+                yield this.sources[i].load ();
+        }
+        rebuild_and_notify ();
+    }
+
+    /* Online Accounts is how every account signs in: always used when the
+     * host has it (or EDS, for GNOME calendars and contacts). */
     private void sync_goa_source () {
-        var preferred = goa_preference_enabled ();
-        var want = preferred && host_has_goa_or_eds ();
+        var want = host_has_goa_or_eds ();
         GoaEdsAccountSource? goa = null;
         for (uint i = 0; i < this.sources.length; i++) {
             goa = this.sources[i] as GoaEdsAccountSource;
@@ -113,15 +96,8 @@ public class Mail.AccountStore : Object {
             message ("AccountStore: GOA/EDS source disabled");
         } else {
             this.using_goa = want && goa != null;
-            if (!want) {
-                var skip = Environment.get_variable ("LETTER_SKIP_GOA");
-                if (skip != null && skip == "1")
-                    message ("AccountStore: LETTER_SKIP_GOA=1 — GOA/EDS source disabled");
-                else if (preferred)
-                    message ("AccountStore: no GOA or EDS on this host — GOA/EDS source skipped");
-                else
-                    message ("AccountStore: use-goa-accounts=false — GOA/EDS source disabled");
-            }
+            if (!want)
+                message ("AccountStore: no GOA or EDS on this host — GOA/EDS source skipped");
         }
     }
 
@@ -139,10 +115,15 @@ public class Mail.AccountStore : Object {
         }
     }
 
+    /* Some account Letter uses: for mail, or a Letter account used only
+     * for calendars or contacts (the main window opens for it too). */
     public bool has_mail_accounts () {
         for (uint i = 0; i < this.items.get_n_items (); i++) {
             var account = this.items.get_item (i) as Account;
-            if (account == null || !account.has_mail)
+            if (account == null)
+                continue;
+            if (!account.has_mail
+                && !(account.is_letter_identity && (account.has_calendar || account.has_contacts)))
                 continue;
             if (account.kind == AccountKind.LOCAL)
                 continue;
@@ -232,6 +213,26 @@ public class Mail.AccountStore : Object {
             for (uint j = 0; j < enrichment.length; j++)
                 merge_into_existing (enrichment[j]);
         }
+
+        /* Letter's engine accounts: what the user chose in Letter, within
+         * what Online Accounts has turned on. */
+        for (uint i = 0; i < this.items.get_n_items (); i++) {
+            var account = (Account) this.items.get_item (i);
+            if (!account.is_letter_identity)
+                continue;
+            account.has_mail = account.use_mail && !account.goa_mail_off;
+            account.has_calendar = account.offers_calendar && account.use_calendar;
+            account.has_contacts = account.offers_contacts && account.use_contacts;
+        }
+
+        /* Online Accounts entries the user removed from Letter: no mail row
+         * (their GNOME calendars and contacts stay). */
+        for (uint i = 0; i < this.items.get_n_items (); i++) {
+            var account = (Account) this.items.get_item (i);
+            if (account.has_mail && !account.is_letter_identity && account.goa_id != null
+                && IdentityGoa.removed_from_letter (account.goa_id))
+                account.has_mail = false;
+        }
     }
 
     private void add_or_merge (Account? incoming) {
@@ -281,6 +282,31 @@ public class Mail.AccountStore : Object {
         return false;
     }
 
+    /** The EDS mail source Letter 1.x ran through Camel for an Online Accounts id. */
+    public string? camel_mail_source (string goa_id) {
+        var reg = this.registry;
+        if (reg == null)
+            return null;
+        foreach (var source in reg.list_sources (E.SOURCE_EXTENSION_MAIL_ACCOUNT)) {
+            var mail = (E.SourceMailAccount) source.get_extension (E.SOURCE_EXTENSION_MAIL_ACCOUNT);
+            var backend = mail.dup_backend_name () ?? "";
+            if (mail.get_builtin () || backend == "" || backend == "maildir"
+                || backend == "mbox" || backend == "local")
+                continue;
+            E.Source? at = source;
+            for (int depth = 0; at != null && depth < 3; depth++) {
+                if (at.has_extension (E.SOURCE_EXTENSION_GOA)) {
+                    if (((E.SourceGoa) at.get_extension (E.SOURCE_EXTENSION_GOA)).dup_account_id () == goa_id)
+                        return source.get_uid ();
+                    break;
+                }
+                var parent = at.get_parent ();
+                at = parent != null ? reg.ref_source (parent) : null;
+            }
+        }
+        return null;
+    }
+
     private static void merge (Account into, Account from) {
         if (into.email == null)
             into.email = from.email;
@@ -288,6 +314,19 @@ public class Mail.AccountStore : Object {
         /* Keep Letter Identity as the mail engine when the same address
          * exists in GOA — RoutingMailBackend keys off letter-imap / letter-graph. */
         var identity = into.is_letter_identity || from.is_letter_identity;
+
+        if (from.is_letter_identity) {
+            into.use_mail = from.use_mail;
+            into.use_calendar = from.use_calendar;
+            into.use_contacts = from.use_contacts;
+            into.can_calendar = from.can_calendar;
+            into.can_contacts = from.can_contacts;
+        }
+        if (from.provider_icon != null) {
+            into.goa_mail_off = from.goa_mail_off;
+            into.goa_calendar_off = from.goa_calendar_off;
+            into.goa_contacts_off = from.goa_contacts_off;
+        }
 
         if (from.provider_icon != null) {
             into.has_mail = from.has_mail || into.has_mail;

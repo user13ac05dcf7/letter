@@ -1,29 +1,77 @@
 /**
- * Product mail-engine seam (Platform Phase 0).
- *
- * UI talks to MailBackend. Today the only implementation is Camel-backed
- * MailSession. A future Letter Engine backend plugs in without rewriting
- * the shell. Cache-first mutation policy applies to this façade — see
- * cache-first-sync-mutations.mdc — not as Camel APIs.
- *
- * Disk-path helpers and tuning constants still live as MailSession statics
- * until extracted; instance mail I/O goes through this interface.
+ * Mail-engine seam. The UI talks to MailBackend; Letter's own engines
+ * implement it (ImapMailBackend, GraphMailBackend, routed per account by
+ * RoutingMailBackend). Cache-first mutation policy applies to this façade.
+ * Disk paths and tuning constants live in MailCache.
  */
 public delegate void Mail.QueuedMoveHideFunc (Account account, Folder from, string uid);
 
 namespace Mail {
     private static bool camel_types_ready;
 
-    /** Camel.init blocks the main thread. Call after the window has mapped,
-     *  and always before the first MailSession or E.SourceRegistry. */
+    /** libcamel still parses MIME (.eml files, Letter 1.x caches) and EDS
+     *  sources carry Camel extensions. Call before the first E.SourceRegistry. */
     public void ensure_camel_types () {
         if (camel_types_ready)
             return;
         camel_types_ready = true;
         Camel.init ("", true);
-        Camel.Provider.init ();
         E.SourceCamel.register_types ();
     }
+}
+
+/* What one list_messages call ended with. Kept per account and folder: a
+ * background check on another account must not overwrite the result the
+ * open account's align is about to read. */
+public class Mail.ListOutcome : Object {
+    public bool incomplete;
+    public bool failed;
+    public bool completed;
+    public bool authoritative;
+}
+
+namespace Mail.MutationErrors {
+    /* A queued move or flag the server refused for good (bad request, no
+     * permission, folder gone…), as opposed to a network or server hiccup
+     * that the next sync may get through. */
+    public bool is_permanent (GLib.Error error) {
+        var msg = error.message ?? "";
+        if (error is IOError.CANCELLED)
+            return false;
+        if (error is LetterImap.Error) {
+            /* PROTOCOL carries the server's NO/BAD text; IO and AUTH are the
+             * connection or the token. */
+            return error is LetterImap.Error.PROTOCOL
+                && (msg.contains (" failed:") || msg.contains ("No mailbox"));
+        }
+        var at = msg.index_of ("HTTP ");
+        if (at >= 0) {
+            var code = int.parse (msg.substring (at + 5, int.min (3, msg.length - at - 5)));
+            if (code == 401 || code == 408 || code == 429)
+                return false;
+            return code >= 400 && code < 500;
+        }
+        return false;
+    }
+
+    /* The server answered (an HTTP status or an IMAP NO/BAD). A failure to
+     * reach it at all — offline, DNS, TLS, an expired token — is not a try:
+     * moves made offline must wait for the network, however long. */
+    public bool server_answered (GLib.Error error) {
+        if (is_permanent (error))
+            return true;
+        var msg = error.message ?? "";
+        var at = msg.index_of ("HTTP ");
+        if (at < 0)
+            return false;
+        var code = int.parse (msg.substring (at + 5, int.min (3, msg.length - at - 5)));
+        return code >= 500 || code == 408 || code == 429;
+    }
+
+    /* Tries before a refused mutation is dropped: a few for a permanent
+     * refusal, more for a flaky server. */
+    public const uint PERMANENT_ATTEMPTS = 3;
+    public const uint TRANSIENT_ATTEMPTS = 20;
 }
 
 public interface Mail.MailBackend : Object {
@@ -33,6 +81,14 @@ public interface Mail.MailBackend : Object {
     public abstract bool last_list_refresh_completed { get; }
     /* Finished walk with Camel already near Letter — safe catastrophic shrink. */
     public abstract bool last_list_refresh_authoritative { get; }
+    /* Outcome of the last list_messages for this account and folder. Prefer
+     * this to the last_list_refresh_* properties, which any concurrent call
+     * overwrites. */
+    public abstract ListOutcome list_outcome (Account account, Folder folder);
+    /* A queued move or flag still waits to reach the server for this folder
+     * (as source, destination or flag target). Header sync skips it so the
+     * server list cannot bring the moved message back. */
+    public abstract bool folder_has_pending_mutations (Account account, Folder folder);
 
     public signal void folder_changed (string account_key, string folder_name);
     /* Headers found so far. The folder list can paint before the walk ends. */
@@ -43,9 +99,6 @@ public interface Mail.MailBackend : Object {
     public signal void draft_saved (Account account, Message? draft, string? replaced_uid);
     public signal void draft_removed (Account account, Folder folder, string uid);
     public signal void transfer_failed (Account account, Folder from, GenericArray<string> uids, string error);
-    /* A body reached the local cache. IMAP servers rarely send previews, so the
-     * message list takes them from here. */
-    public signal void preview_ready (Account account, Folder folder, string uid, string preview);
 
     public abstract async GenericArray<Folder> list_folders (
         Account account,
@@ -78,17 +131,6 @@ public interface Mail.MailBackend : Object {
         Account account,
         Folder folder,
         uint max_new = 500,
-        Cancellable? cancellable = null
-    ) throws Error;
-
-    /**
-     * Previews for mail whose bodies were cached before previews were stored:
-     * uid → preview of the mail that got one; null when nothing is to be done
-     * (done before, or the engine already carries previews with its headers).
-     */
-    public abstract async HashTable<string, string>? store_missing_previews (
-        Account account,
-        Folder folder,
         Cancellable? cancellable = null
     ) throws Error;
 
@@ -353,36 +395,8 @@ public interface Mail.MailBackend : Object {
 
     public abstract async void reset_account_storage (Account account) throws Error;
 
-    /**
-     * Construct the default (Camel) backend. Golden-path Engine will add
-     * another implementation; keep call sites on this factory.
-     */
-    public static MailBackend open (E.SourceRegistry registry) {
-        ensure_camel_types ();
-        return new MailSession (registry);
-    }
-
-    /** Letter IMAP engine (Phase 2) — no Camel / EDS. */
-    public static MailBackend open_imap () {
-        return new ImapMailBackend ();
-    }
-
-    /** Letter Graph engine (Phase 2) — no Camel / evolution-ews. */
-    public static MailBackend open_graph () {
-        return new GraphMailBackend ();
-    }
-
-    /**
-     * Pick backend(s) for this session: Identity letter-imap / letter-graph
-     * use Letter engines; GOA/EDS accounts keep Camel when a registry exists.
-     */
-    public static MailBackend open_for_store (E.SourceRegistry? registry, bool has_letter_engine) {
-        if (has_letter_engine)
-            return new RoutingMailBackend (registry);
-        if (registry != null) {
-            ensure_camel_types ();
-            return new MailSession (registry);
-        }
-        return new ImapMailBackend ();
+    /** Letter's engines, routed per account. */
+    public static MailBackend open_for_store () {
+        return new RoutingMailBackend ();
     }
 }

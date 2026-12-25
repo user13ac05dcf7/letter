@@ -10,6 +10,8 @@ public errordomain LetterImap.Error {
 
 public class LetterImap.Client : Object {
     private SocketConnection? connection;
+    /* The connection, or the TLS layer on it after STARTTLS. */
+    private IOStream? stream;
     private DataInputStream? input;
     private DataOutputStream? output;
     private uint next_tag = 1;
@@ -18,15 +20,31 @@ public class LetterImap.Client : Object {
     public string? greeting { get; private set; }
 
     public void connect_tls (string host, uint16 port = 993, Cancellable? cancellable = null) throws GLib.Error {
+        connect_secure (host, port, false, false, cancellable);
+    }
+
+    /**
+     * Implicit TLS (993) or STARTTLS (143). accept_invalid takes any
+     * certificate: only when the user said so in Online Accounts (a
+     * self-signed home server).
+     */
+    public void connect_secure (string host, uint16 port, bool starttls, bool accept_invalid,
+                                Cancellable? cancellable = null) throws GLib.Error {
         var client = new SocketClient () {
-            tls = true,
+            tls = !starttls,
             tls_validation_flags = TlsCertificateFlags.VALIDATE_ALL,
         };
-
-        this.connection = client.connect_to_host (host, port, cancellable);
-        this.input = new DataInputStream (this.connection.get_input_stream ());
-        this.input.set_newline_type (DataStreamNewlineType.CR_LF);
-        this.output = new DataOutputStream (this.connection.get_output_stream ());
+        if (accept_invalid) {
+            client.event.connect ((event, connectable, stream) => {
+                if (event == SocketClientEvent.TLS_HANDSHAKING && stream is TlsClientConnection)
+                    ((TlsClientConnection) stream).accept_certificate.connect (() => true);
+            });
+        }
+        var tcp = client.connect_to_host (host, port, cancellable);
+        this.connection = tcp as SocketConnection;
+        if (this.connection == null && tcp is TlsConnection)
+            this.connection = ((TlsConnection) tcp).base_io_stream as SocketConnection;
+        bind (tcp);
 
         this.greeting = read_line (cancellable);
         if (this.greeting == null || !this.greeting.has_prefix ("* OK")) {
@@ -34,6 +52,28 @@ public class LetterImap.Client : Object {
                 "Unexpected IMAP greeting: %s".printf (this.greeting ?? "(null)")
             );
         }
+        if (!starttls)
+            return;
+        var resp = command ("STARTTLS", cancellable);
+        if (!resp.ok)
+            throw new LetterImap.Error.PROTOCOL ("STARTTLS refused: %s".printf (resp.text));
+        /* The identity lets GIO check the certificate against the host. */
+        var tls = TlsClientConnection.@new (tcp, new NetworkAddress (host, port));
+        if (accept_invalid)
+            tls.accept_certificate.connect (() => true);
+        tls.handshake (cancellable);
+        bind (tls);
+    }
+
+    /* After STARTTLS the filters are replaced, so they must not close the
+     * plain streams under the TLS layer. */
+    private void bind (IOStream stream) {
+        this.stream = stream;
+        this.input = new DataInputStream (stream.get_input_stream ());
+        this.input.set_close_base_stream (false);
+        this.input.set_newline_type (DataStreamNewlineType.CR_LF);
+        this.output = new DataOutputStream (stream.get_output_stream ());
+        this.output.set_close_base_stream (false);
     }
 
     public void login (string user, string password, Cancellable? cancellable = null) throws GLib.Error {
@@ -82,6 +122,8 @@ public class LetterImap.Client : Object {
             if (!line.has_prefix ("* LIST"))
                 return;
             raw_list_lines.add (line);
+            if (this.delimiter == null)
+                this.delimiter = extract_list_delimiter (line);
             var name = extract_list_mailbox (line);
             if (name != null && name.length > 0)
                 mailboxes.add (name);
@@ -97,6 +139,32 @@ public class LetterImap.Client : Object {
             );
         }
         return mailboxes;
+    }
+
+    /** Hierarchy delimiter of the last LIST ("/" , "." …); null when NIL or unknown. */
+    public string? delimiter { get; private set; }
+
+    /** STATUS (UIDVALIDITY); 0 when the server does not say. */
+    public uint64 uidvalidity (string mailbox, Cancellable? cancellable = null) throws GLib.Error {
+        uint64 value = 0;
+        var resp = command_collect (
+            "STATUS %s (UIDVALIDITY)".printf (quote (mailbox)),
+            cancellable,
+            (line) => {
+                if (!line.has_prefix ("* STATUS"))
+                    return;
+                var at = line.index_of ("UIDVALIDITY ");
+                if (at < 0)
+                    return;
+                var digits = new StringBuilder ();
+                for (int i = at + 12; i < line.length && line[i].isdigit (); i++)
+                    digits.append_c (line[i]);
+                uint64.try_parse (digits.str, out value);
+            }
+        );
+        if (!resp.ok)
+            throw new LetterImap.Error.PROTOCOL ("STATUS failed: %s".printf (resp.text));
+        return value;
     }
 
     public class MailboxStatus : Object {
@@ -386,6 +454,7 @@ public class LetterImap.Client : Object {
         /* IMAP INTERNALDATE — fallback when Date is asctime / missing. */
         public string? internal_date { get; set; }
         public string? to { get; set; }
+        public string? cc { get; set; }
         public string? message_id { get; set; }
         public string? in_reply_to { get; set; }
         public string? references { get; set; }
@@ -416,7 +485,7 @@ public class LetterImap.Client : Object {
 
         var headers = new GenericArray<Header> ();
         var cmd = ("FETCH %u:%u (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS " +
-            "(FROM SUBJECT DATE TO MESSAGE-ID IN-REPLY-TO REFERENCES " +
+            "(FROM SUBJECT DATE TO CC MESSAGE-ID IN-REPLY-TO REFERENCES " +
             "CONTENT-TYPE CONTENT-DISPOSITION)] BODY.PEEK[1]<0.%u>)").printf (
             from_seq, to_seq, HEADER_SNIPPET_OCTETS
         );
@@ -644,7 +713,7 @@ public class LetterImap.Client : Object {
         }
         unowned uint8[] bytes = payload.data;
         size_t wrote = 0;
-        var raw_out = this.connection.get_output_stream ();
+        var raw_out = this.stream.get_output_stream ();
         raw_out.write_all (bytes[0:nbytes], out wrote, cancellable);
         if (wrote != nbytes) {
             throw new LetterImap.Error.IO (
@@ -695,9 +764,12 @@ public class LetterImap.Client : Object {
         } catch (GLib.Error e) {
         }
         try {
+            if (this.stream != null)
+                this.stream.close (null);
             this.connection?.close (null);
         } catch (GLib.Error e) {
         }
+        this.stream = null;
         this.connection = null;
         this.input = null;
         this.output = null;
@@ -1004,6 +1076,21 @@ public class LetterImap.Client : Object {
         return utf16.str;
     }
 
+    /** The quoted delimiter of a LIST line, or null for NIL. */
+    internal static string? extract_list_delimiter (string line) {
+        var close = line.index_of_char (')');
+        if (!line.has_prefix ("* LIST") || close < 0)
+            return null;
+        var rest = line.substring (close + 1).strip ();
+        if (!rest.has_prefix ("\"") || rest.length < 3)
+            return null;
+        if (rest[1] == '\\' && rest.length >= 4 && rest[3] == '"')
+            return rest.substring (2, 1);
+        if (rest[2] != '"')
+            return null;
+        return rest.substring (1, 1);
+    }
+
     internal static string? extract_list_mailbox (string line) {
         /* * LIST (\HasNoChildren) "/" "INBOX"
          * * LIST () NIL INBOX
@@ -1116,6 +1203,9 @@ public class LetterImap.Client : Object {
                 break;
             case "to":
                 header.to = value;
+                break;
+            case "cc":
+                header.cc = value;
                 break;
             case "message-id":
                 header.message_id = value;

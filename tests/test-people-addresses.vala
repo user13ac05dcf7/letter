@@ -81,6 +81,27 @@ void test_people_group_imap_rows () {
     assert (b[0] == "ada@example.org");
 }
 
+/* A line of the header list cache hands its addresses back, and they do not
+ * end up in the thread references. */
+void test_header_cache_line () {
+    var folder = new Folder () { name = "Inbox", full_name = "INBOX" };
+    string[] lines = {
+        "1\t1766000000\t1\t11\tHello\tAda\tme@example.com\t\tHi\t\t\tada@example.org\tme@example.com",
+        "2\t1766000001\t1\t12\tRe: Hello\tAda\tme@example.com\t\tHi\t\t11,10\tada@example.org\tme@example.com",
+        "3\t1766000002\t1\t13\tOld cache\tAda\tme@example.com\t\tHi\t\t11",
+    };
+    var rows = new GenericArray<Message> ();
+    Mail.Window.append_header_cache_lines (rows, folder, lines, false, 0, lines.length);
+    assert (rows.length == 3);
+    assert (rows[0].from_address == "ada@example.org");
+    assert (rows[0].recipient_addresses == "me@example.com");
+    assert (rows[0].msgid_refs.length == 0);
+    assert (rows[1].from_address == "ada@example.org");
+    assert (rows[1].msgid_refs.length == 2 && rows[1].msgid_refs[1] == 10);
+    assert (rows[2].from_address == null);
+    assert (rows[2].msgid_refs.length == 1);
+}
+
 int main (string[] args) {
     Test.init (ref args);
     ensure_camel_types ();
@@ -90,5 +111,6 @@ int main (string[] args) {
     Test.add_func ("/people-addresses/existing", test_existing_addresses_win);
     Test.add_func ("/people-addresses/empty", test_no_headers_stays_empty);
     Test.add_func ("/people-addresses/group", test_people_group_imap_rows);
+    Test.add_func ("/people-addresses/header-cache-line", test_header_cache_line);
     return Test.run ();
 }

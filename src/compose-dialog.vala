@@ -44,6 +44,16 @@ public class Mail.ComposeWindow : Adw.ApplicationWindow {
     private bool attachment_offer_done;
     private bool draft_save_in_progress;
     private bool draft_save_queued;
+    /* Saved by the timer, not by the user: closing still asks, and Discard
+     * removes that draft. */
+    private bool autosaved_unconfirmed;
+    private const uint AUTOSAVE_SECONDS = 30;
+    /* Local crash copy (see compose-recovery.vala): cheap, so more often. */
+    private const uint RECOVERY_SECONDS = 10;
+    private uint recovery_source;
+    private bool recovery_busy;
+    private string? recovery_signature;
+    private string? recovery_files_signature;
     private GenericSet<string> original_participants = new GenericSet<string> (str_hash, str_equal);
     private uint signature_index;
     private string compose_id;
@@ -295,6 +305,20 @@ public class Mail.ComposeWindow : Adw.ApplicationWindow {
         add_file_drop_target (this);
 
         close_request.connect (on_close_request);
+        Timeout.add_seconds (AUTOSAVE_SECONDS, () => {
+            if (this.force_close)
+                return Source.REMOVE;
+            autosave_draft.begin ();
+            return Source.CONTINUE;
+        });
+        this.recovery_source = Timeout.add_seconds (RECOVERY_SECONDS, () => {
+            if (this.force_close) {
+                this.recovery_source = 0;
+                return Source.REMOVE;
+            }
+            write_recovery.begin ();
+            return Source.CONTINUE;
+        });
         add_send_shortcut ();
         update_send_sensitive ();
     }
@@ -345,7 +369,80 @@ public class Mail.ComposeWindow : Adw.ApplicationWindow {
     public void adopt_compose_id (string id) {
         if (id == null || id.length == 0)
             return;
+        if (id != this.compose_id)
+            ComposeRecovery.remove (this.compose_id);
         this.compose_id = id;
+        this.recovery_signature = null;
+        this.recovery_files_signature = null;
+    }
+
+    /* Reopened from a local copy after Letter closed without saving it:
+     * closing asks again instead of dropping it silently. */
+    public void mark_recovered () {
+        this.body_mutated = true;
+        this.toast_overlay.add_toast (new Adw.Toast (
+            _("Recovered: Letter closed before this message was sent or saved.")
+        ) {
+            timeout = 0,
+        });
+    }
+
+    private async void write_recovery () {
+        if (this.force_close || this.sending || !this.toolbar_live || this.recovery_busy)
+            return;
+        this.recovery_busy = true;
+        try {
+            string plain;
+            string html;
+            yield this.body_view.get_bodies (out plain, out html);
+            if (this.force_close || this.sending)
+                return;
+            if (!has_draft_worthy_content (plain)) {
+                if (this.recovery_signature != null)
+                    ComposeRecovery.remove (this.compose_id);
+                this.recovery_signature = null;
+                this.recovery_files_signature = null;
+                return;
+            }
+            var signature = string.join ("\x1f",
+                this.to_row.text, this.cc_row.text, this.bcc_row.text,
+                this.subject_row.text, html, this.priority_toggle.active ? "1" : "0");
+            var files = new StringBuilder ();
+            for (uint i = 0; i < this.attachments.length; i++)
+                files.append_printf ("%s\x1f%" + int64.FORMAT + "\x1e",
+                    this.attachments[i].filename ?? "",
+                    this.attachments[i].data != null ? (int64) this.attachments[i].data.get_size () : this.attachments[i].size_bytes);
+            var files_changed = files.str != this.recovery_files_signature;
+            if (signature == this.recovery_signature && !files_changed)
+                return;
+            var account = selected_account ();
+            var copy = new ComposeRecovery () {
+                id = this.compose_id,
+                account_uid = account != null ? (account.source_uid ?? account.uid) : "",
+                to = this.to_row.text,
+                cc = this.cc_row.text,
+                bcc = this.bcc_row.text,
+                subject = this.subject_row.text,
+                plain = plain,
+                html = html,
+                high_priority = this.priority_toggle.active,
+                is_forward = this.is_forward,
+                attachments = this.attachments,
+            };
+            if (this.thread_of != null) {
+                copy.reply_uid = this.thread_of.uid;
+                copy.reply_message_id = this.thread_of.message_id;
+                copy.reply_in_reply_to = this.thread_of.in_reply_to;
+                copy.reply_conversation_id = this.thread_of.conversation_id;
+            }
+            copy.save (files_changed);
+            this.recovery_signature = signature;
+            this.recovery_files_signature = files.str;
+        } catch (Error e) {
+            debug ("Compose recovery copy failed: %s", e.message);
+        } finally {
+            this.recovery_busy = false;
+        }
     }
 
     public void set_thread_parent (MessageContent? thread) {
@@ -444,7 +541,7 @@ public class Mail.ComposeWindow : Adw.ApplicationWindow {
         } catch (Error e) {
         }
 
-        if (!has_unsaved_changes (body)) {
+        if (!has_unsaved_changes (body) && !this.autosaved_unconfirmed) {
             this.force_close = true;
             this.prompting = false;
             close ();
@@ -659,6 +756,12 @@ public class Mail.ComposeWindow : Adw.ApplicationWindow {
         persist_size ();
         if (this.force_close) {
             disconnect_draft_signals ();
+            /* Sent, saved or discarded: the crash copy has done its job. */
+            if (this.recovery_source != 0) {
+                Source.remove (this.recovery_source);
+                this.recovery_source = 0;
+            }
+            ComposeRecovery.remove (this.compose_id);
             return false;
         }
 
@@ -673,7 +776,7 @@ public class Mail.ComposeWindow : Adw.ApplicationWindow {
     private async void prompt_close () {
         this.prompting = true;
         present_for_attention ();
-        var updating = this.editing_draft != null;
+        var updating = this.editing_draft != null && !this.autosaved_unconfirmed;
         var dialog = new Adw.AlertDialog (
             updating ? _("Save changes to draft?") : _("Save this message as a draft?"),
             updating
@@ -715,7 +818,34 @@ public class Mail.ComposeWindow : Adw.ApplicationWindow {
     }
 
     private async bool save_draft () throws Error {
-        return yield save_draft_to_folder ();
+        var saved = yield save_draft_to_folder ();
+        if (saved)
+            this.autosaved_unconfirmed = false;
+        return saved;
+    }
+
+    /* A crash, a power cut or a forgotten window must not cost a long
+     * message: changed content goes to Drafts every AUTOSAVE_SECONDS. */
+    private async void autosave_draft () {
+        if (this.force_close || this.sending || this.prompting
+            || !this.toolbar_live || this.draft_save_in_progress)
+            return;
+        string body;
+        try {
+            body = yield this.body_view.get_plain ();
+        } catch (Error e) {
+            return;
+        }
+        if (!has_unsaved_changes (body) || this.force_close || this.sending)
+            return;
+        try {
+            if (yield save_draft_to_folder ()) {
+                this.autosaved_unconfirmed = true;
+                Utils.sync_log ("compose: draft autosaved");
+            }
+        } catch (Error e) {
+            debug ("Draft autosave failed: %s", e.message);
+        }
     }
 
     private async bool save_draft_to_folder () throws Error {
@@ -826,6 +956,11 @@ public class Mail.ComposeWindow : Adw.ApplicationWindow {
         this.send_button.sensitive = false;
         Idle.add (send.callback);
         yield;
+        /* An autosave in flight would leave its draft behind after sending. */
+        while (this.draft_save_in_progress) {
+            Timeout.add (50, send.callback);
+            yield;
+        }
 
         string plain;
         string html;
